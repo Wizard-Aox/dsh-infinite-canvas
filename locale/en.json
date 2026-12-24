@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Infinite canvas",
+    "description": "A canvas-first AI image workspace with node-based generation, reference connections, annotations and freeform layout."
+  }
+}

@@ -1,0 +1,13 @@
+/* Sidebar launcher icon for the standalone infinite canvas. */
+.panelIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: inherit;
+}
+
+.panelIcon[data-active] {
+  color: var(--dsw-alias-brand-primary);
+}

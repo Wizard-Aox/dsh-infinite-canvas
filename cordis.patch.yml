@@ -1,0 +1,4 @@
+# dsh-infinite-canvas bundle patch: a canvas-first standalone plugin row.
+- insert:
+    - id: infinite-canvas
+      name: 'dsh-infinite-canvas'
