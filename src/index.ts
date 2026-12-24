@@ -360,7 +360,6 @@ export { applySkillConfigSteps, configNote, configView, missingFields, parseSkil
 export { recipeFor, recipeNames } from './skill-config-recipes.ts'
 export { isZipDirectory, readZipDirectory, readZipEntry } from './zip.ts'
 export { canvasStore, isBlockedFileName, fileKindOf, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName } from './canvas-store.ts'
-export { checkForUpdate, clearUpdateCache, compareVersions, CURRENT_VERSION, installUpdate, profileFromProcess, updateInstallTarget } from './updater.ts'
 export { clearDiagnostics, listDiagnostics, networkErrorFields, redactDiagnosticText, recordDiagnostic, DIAGNOSTIC_MAX, type DiagnosticEntry } from './diagnostics-store.ts'
 
 /** The branded settings namespace of this plugin (the card edits it). */
@@ -888,8 +887,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
   // images in the tool result instead of injecting a synthetic user message.
   const subscriptions = new SubscriptionManager(ctx)
   const runtime = new ImageGenerationRuntime(channelsView, undefined, subscriptions)
-  const pendingConversationImages = new Map<string, ImageAttachmentRef>()
-  const canvasPresence = new CanvasPresence()
+    const canvasPresence = new CanvasPresence()
 
   // Host-rendered copy (skill catalog labels, run errors, produced node titles)
   // resolves through the same dictionaries the browser bundle ships, so a run
@@ -1230,15 +1228,6 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
           // Do not read current()/the mutable settings namespace for this grant.
           resolveRemoteAccess: () => config?.remoteAccess === 'trusted-host' ? 'trusted-host' : 'read-only',
           resolveConnection: () => (sctx as unknown as { get(name: string): unknown }).get('connection') as RemoteAccessConnection | undefined,
-          resolveUpdateContext: () => {
-            const host = (sctx as unknown as { get(name: string): unknown }).get('profileContext') as { name?: unknown; dir?: unknown } | undefined
-            const manager = (sctx as unknown as { get(name: string): unknown }).get('pluginManager') as Pick<import('./updater.ts').UpdateHostContext, 'installBundle'> | undefined
-            return {
-              ...(typeof host?.name === 'string' ? { profile: host.name } : {}),
-              ...(typeof host?.dir === 'string' ? { profileDir: host.dir } : {}),
-              ...(typeof manager?.installBundle === 'function' ? { installBundle: (spec: string, options: { saveExact: boolean }) => manager.installBundle!(spec, options) } : {}),
-            }
-          },
           resolve: () => {
             const value = resolve()
             const channel = value.channels.find(candidate => candidate.id === value.defaultChannelId) ?? value.channels[0]
@@ -1250,13 +1239,9 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
             const value = resolve()
             return [...new Set(value.channels.flatMap(channel => channel.models.map(model => model.alias)))]
           },
-          attachments: sctx.attachments,
-          pendingConversationImages,
           runtime,
           subscriptions,
           presence: canvasPresence,
-          resolveStorage: () => resolve().storage,
-          resolveShareKey: () => unwrapConfig(current()).shareImgBBKey ?? '',
           skills: skillRunner,
           pptRuntime,
           skillLibrary,

@@ -12,13 +12,11 @@ import { mkdir as fsMkdir } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import type { ImageAttachmentRef, ImageMediaType, SaveImageAttachment } from '@deepseek-ai/dsh-attachment'
+import type { ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { SettingsConflictError, type SettingsDescriptor } from '@deepseek-ai/dsh-settings'
 import type { SubscriptionManager } from './subscription/manager.ts'
 import { pickImageMetadata } from './image-metadata.ts'
 import { imageDimensions } from './image-dimensions.ts'
-import { ImageShareError, MAX_SHARE_IMAGE_BYTES, SHARE_PROBE_IMAGE, uploadSharedImage } from './image-share.ts'
-import { SHARE_API } from './protocol.ts'
 import { isLoopbackRequest, remoteSettingsMutationAllowed, requestAccessRejection, type RemoteAccess, type RemoteAccessConnection } from './remote-access.ts'
 import type { UpstreamConfig } from './engine.ts'
 import { PromptConfigError, enhancePrompt, listImageModels, listPromptModels, polishPrompt, type PromptEndpoint, type PromptEndpointOverride } from './prompt-enhancer.ts'
@@ -33,11 +31,8 @@ import { addTempUploads, listTempUploads, readTempUpload, removeTempUploads } fr
 import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryImagesAction, GalleryPlacement, TempUploadedImage } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
-import { testStorage, type StorageSyncConfig } from './storage-sync.ts'
-import { checkForUpdate, CURRENT_VERSION, installUpdate, updateInstallTarget, type UpdateHostContext } from './updater.ts'
 import { IMAGE_PRESETS } from './presets.ts'
-import { clearDiagnostics, listDiagnostics } from './diagnostics-store.ts'
-import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView } from './protocol.ts'
+import { CANVAS_API, CANVAS_SKILL_API, DATA_FOLDER_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, USAGE_API, isChannelProtocolPreference, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView } from './protocol.ts'
 
 /** Cap on JSON request bodies (settings ops and generate payloads are small). */
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
@@ -45,16 +40,6 @@ const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
 /** Generate bodies carry reference images as data URLs. 30 MiB of raw
  *  references expands to ~40 MiB of base64; keep room for a mask and metadata. */
 const MAX_GENERATE_BODY_BYTES = 64 * 1024 * 1024
-
-/** Last client-plugin boot report, kept in memory for support diagnostics. */
-let lastClientBoot: {
-  version: string
-  slots: unknown[]
-  registered: unknown[]
-  errors: unknown[]
-  userAgent: string
-  receivedAt: number
-} | undefined
 
 /** Cap on history append bodies (base64 result images can be much larger). */
 const MAX_HISTORY_BODY_BYTES = 64 * 1024 * 1024
@@ -109,8 +94,6 @@ export interface ImageGenRoutesDeps {
   resolveRemoteAccess?: () => RemoteAccess
   /** Resolve dynamically so service replacement/removal cannot leave stale trust. */
   resolveConnection?: () => RemoteAccessConnection | undefined
-  /** Optional launcher facts; older hosts keep argv/env discovery. */
-  resolveUpdateContext?: () => UpdateHostContext
   /** The settings seam (namespace storage). */
   settings: SettingsSeam
   /** Internal namespace when the host entry differs from the bridge alias. */
@@ -123,15 +106,6 @@ export interface ImageGenRoutesDeps {
   resolvePrompt?: (override?: PromptEndpointOverride) => PromptEndpoint
   /** Models explicitly selected for this image API endpoint (legacy path). */
   resolveImageModels?: () => string[]
-  /** Host attachment storage used by Agent tool-result previews. */
-  attachments?: {
-    readImage: (ref: ImageAttachmentRef) => Promise<{ ref: ImageAttachmentRef; data: Uint8Array }>
-    saveImage?: (input: SaveImageAttachment) => Promise<ImageAttachmentRef>
-  }
-  /** Latest composer image staged for the direct edit_image command. */
-  pendingConversationImages?: {
-    set: (sessionId: string, ref: ImageAttachmentRef) => void
-  }
   /** Overrideable history backend, primarily for host integration tests. */
   history?: {
     list: () => Promise<HistoryEntry[]>
@@ -164,10 +138,6 @@ export interface ImageGenRoutesDeps {
   canvas?: CanvasBackend
   /** Browser mirror for the Agent canvas tools (absent on non-GUI hosts). */
   presence?: CanvasPresence
-  /** Resolve the redacted ImgBB setting on the host only. */
-  resolveShareKey?: () => string
-  /** Resolve the object-storage sync settings (with the real secret). */
-  resolveStorage?: () => StorageSyncConfig
   /** Shared host queue, used by Agent tools and browser task endpoints. */
   runtime?: ImageGenerationRuntime
   /** Subscription login/status manager; absent on hosts without Credentials. */
@@ -532,34 +502,6 @@ function imageFileFrom(rawUrl: string | undefined, basePath: string): string | u
   return decodeURIComponent(pathname.slice(basePath.length + 1))
 }
 
-/** Parse the durable image reference carried by an Agent tool-result view. */
-function agentImageRefFrom(rawUrl: string | undefined): ImageAttachmentRef | undefined {
-  if (rawUrl === undefined) return undefined
-  let url: URL
-  try {
-    url = new URL(rawUrl, 'http://localhost')
-  } catch {
-    return undefined
-  }
-  if (url.pathname !== AGENT_IMAGE_API) return undefined
-  const attachmentId = url.searchParams.get('attachment_id') ?? ''
-  const mediaType = url.searchParams.get('media_type') ?? ''
-  const bytes = Number(url.searchParams.get('bytes'))
-  const width = Number(url.searchParams.get('width'))
-  const height = Number(url.searchParams.get('height'))
-  if (attachmentId === '' || !isImageMediaType(mediaType)
-    || !Number.isSafeInteger(bytes) || bytes < 1
-    || !Number.isSafeInteger(width) || width < 1
-    || !Number.isSafeInteger(height) || height < 1) return undefined
-  return {
-    attachmentId: attachmentId as ImageAttachmentRef['attachmentId'],
-    mediaType,
-    bytes,
-    width,
-    height,
-  }
-}
-
 function isImageMediaType(value: string): value is ImageMediaType {
   return value === 'image/png' || value === 'image/jpeg' || value === 'image/webp' || value === 'image/gif'
 }
@@ -716,61 +658,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
   }
 
   return [
-    // ---------------------------- composer image for /edit_image (exact)
-    ...(deps.attachments?.saveImage === undefined || deps.pendingConversationImages === undefined ? [] : [{
-      kind: 'exact' as const,
-      path: CONVERSATION_IMAGE_API,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req, MAX_JSON_BODY_BYTES)
-        const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
-        const dataUrl = typeof body?.dataUrl === 'string' ? imageDataUrl(body.dataUrl) : undefined
-        if (sessionId === '' || dataUrl === undefined) {
-          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'sessionId and image data are required' })
-          return
-        }
-        try {
-          const ref = await deps.attachments!.saveImage!({
-            data: dataUrl.data,
-            mediaType: dataUrl.mediaType,
-            ...typeof body?.name === 'string' && body.name.trim() !== '' ? { name: body.name.trim() } : {},
-          })
-          deps.pendingConversationImages!.set(sessionId, ref)
-          writeJson(res, 200, { ok: true })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'image-save-failed', message: messageOf(error) })
-        }
-      },
-    } satisfies WebRoute]),
-    // ------------------------------------ Agent tool-result image (prefix)
-    ...(deps.attachments === undefined ? [] : [{
-      kind: 'prefix' as const,
-      path: AGENT_IMAGE_API,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
-        if (!authorize(req, res)) return
-        if (req.method !== 'GET') {
-          writeJson(res, 405, { error: `method not allowed: ${req.method}` })
-          return
-        }
-        const ref = agentImageRefFrom(req.url)
-        if (ref === undefined) {
-          writeJson(res, 400, { error: 'invalid image reference' })
-          return
-        }
-        try {
-          const stored = await deps.attachments!.readImage(ref)
-          res.writeHead(200, {
-            'content-type': stored.ref.mediaType,
-            'content-length': stored.data.byteLength,
-            'cache-control': 'private, max-age=3600',
-          })
-          res.end(Buffer.from(stored.data))
-        } catch {
-          // Do not expose attachment-store details through the browser route.
-          writeJson(res, 404, { error: 'image attachment not found' })
-        }
-      },
-    } satisfies WebRoute]),
     // -------------------------------------------- image model discovery
     // Accepts optional temporary per-channel credentials so the settings card
     // can probe the endpoint the user is *typing* without saving first:
@@ -898,41 +785,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         }
       },
     },
-    ...[SHARE_API.upload, SHARE_API.test].map(path => ({
-      kind: 'exact' as const,
-      path,
-      handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-        if (!guard(req, res, 'POST')) return
-        const key = deps.resolveShareKey?.().trim() ?? ''
-        if (key === '') {
-          writeJson(res, 400, { ok: false, code: 'share-key-missing', message: 'Configure the ImgBB API key in Image sharing settings.' })
-          return
-        }
-        const test = path === SHARE_API.test
-        // A probe deliberately uses a fixed image. Uploads send raster bytes
-        // from the client and never dereference a user-supplied URL.
-        if (!test && !req.headers['content-type']?.startsWith('image/')) {
-          writeJson(res, 415, { ok: false, code: 'share-invalid-image', message: 'An image request body is required.' })
-          return
-        }
-        const data = test ? SHARE_PROBE_IMAGE : await readRawBody(req, MAX_SHARE_IMAGE_BYTES)
-        if (data === undefined) {
-          writeJson(res, 413, { ok: false, code: 'share-invalid-image', message: 'The image exceeds 32 MB.' })
-          return
-        }
-        try {
-          const link = await uploadSharedImage(data, key, test ? 60 : undefined)
-          writeJson(res, 200, test ? { ok: true } : { ok: true, link })
-        } catch (error) {
-          const code = error instanceof ImageShareError ? error.code : 'share-upload-failed'
-          writeJson(res, code === 'share-invalid-image' ? 415 : 502, {
-            ok: false,
-            code,
-            message: error instanceof ImageShareError ? error.message : 'The sharing service is unavailable.',
-          })
-        }
-      },
-    })),
     // ------------------------------------------ temporary image uploads
     {
       kind: 'exact',
@@ -1119,46 +971,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
       kind: 'exact', path: TASK_API.list,
       handler: async (req, res) => { if (!guard(req, res, 'POST')) return; writeJson(res, 200, { ok: true, tasks: runtime.queue.summaries() }) },
     },
-    // ------------------------------------------------ generation diagnostics
-    // Every upstream attempt is retained host-side so a failure can be
-    // explained after the fact (#38). The entries are already redacted when
-    // recorded; this route only reads them back.
-    {
-      kind: 'exact', path: DIAGNOSTICS_API.list,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        writeJson(res, 200, { ok: true, entries: listDiagnostics() })
-      },
-    },
-    {
-      kind: 'exact', path: DIAGNOSTICS_API.clear,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        clearDiagnostics()
-        writeJson(res, 200, { ok: true })
-      },
-    },
-    // Client boot report: which build loaded and which slots it seated. The
-    // renderer can cache the client bundle, so this is the one honest answer to
-    // "did my change reach the page?" - read it back with an empty POST.
-    {
-      kind: 'exact', path: CLIENT_BOOT_API.report,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        if (body !== undefined && typeof body.version === 'string') {
-          lastClientBoot = {
-            version: body.version,
-            slots: Array.isArray(body.slots) ? body.slots : [],
-            registered: Array.isArray(body.registered) ? body.registered : [],
-            errors: Array.isArray(body.errors) ? body.errors : [],
-            userAgent: typeof body.userAgent === 'string' ? body.userAgent.slice(0, 200) : '',
-            receivedAt: Date.now(),
-          }
-        }
-        writeJson(res, 200, { ok: true, last: lastClientBoot ?? null })
-      },
-    },
     {
       kind: 'exact', path: TASK_API.get,
       handler: async (req, res) => {
@@ -1167,64 +979,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         const task = typeof body?.id === 'string' ? runtime.queue.get(body.id) : undefined
         if (task === undefined) { writeJson(res, 200, { ok: false, code: 'not-found', message: 'task not found' }); return }
         writeJson(res, 200, { ok: true, task })
-      },
-    },
-    {
-      kind: 'exact', path: TASK_API.cancel,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const task = typeof body?.id === 'string' ? runtime.queue.cancel(body.id) : undefined
-        if (task === undefined) { writeJson(res, 200, { ok: false, code: 'not-found', message: 'task not found' }); return }
-        writeJson(res, 200, { ok: true, task })
-      },
-    },
-    {
-      kind: 'exact', path: TASK_API.retry,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const task = typeof body?.id === 'string' ? runtime.queue.retry(body.id) : undefined
-        if (task === undefined) { writeJson(res, 200, { ok: false, code: 'not-found', message: 'task not found' }); return }
-        writeJson(res, 200, { ok: true, task })
-      },
-    },
-    // ----------------------------------------------- update check
-    {
-      kind: 'exact',
-      path: UPDATE_API.check,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        try {
-          writeJson(res, 200, { ok: true, update: { ...await checkForUpdate(), ...updateInstallTarget(undefined, undefined, deps.resolveUpdateContext?.()) } })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'update-check-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // ----------------------------------------------- update apply
-    {
-      kind: 'exact',
-      path: UPDATE_API.apply,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const version = body !== undefined && typeof body.version === 'string' ? body.version.trim() : ''
-        if (version === '') {
-          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'update version is required' })
-          return
-        }
-        try {
-          const latest = await checkForUpdate()
-          if (!latest.updateAvailable || latest.latestVersion !== version) {
-            writeJson(res, 200, { ok: false, code: 'update-not-available', message: `version ${version} is not the latest available release` })
-            return
-          }
-          await installUpdate(version, undefined, undefined, undefined, deps.resolveUpdateContext?.())
-          writeJson(res, 200, { ok: true, currentVersion: CURRENT_VERSION, updatedVersion: version, restartRequired: true })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'update-failed', message: messageOf(error) })
-        }
       },
     },
     // ------------------------------------------------ subscription status
@@ -2296,25 +2050,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 200, { ok: true, path: dir })
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'data-folder-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // ------------------------------------------------- storage: probe upload
-    {
-      kind: 'exact',
-      path: STORAGE_API.test,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const storage = deps.resolveStorage?.()
-        if (storage === undefined) {
-          writeJson(res, 200, { ok: false, code: 'storage-unavailable', message: '存储配置不可用' })
-          return
-        }
-        try {
-          const result = await testStorage(storage)
-          writeJson(res, 200, { ok: true, ms: result.ms, key: result.key })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'storage-test-failed', message: messageOf(error) })
         }
       },
     },
