@@ -1784,6 +1784,22 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     }
   }, [createConfigNode, createTextNode])
 
+  /** Create a fresh generation-config node to the right of an image node and
+   *  connect that image as its first reference input, then open its composer. */
+  const createConfigFromImage = useCallback((imageNode: CanvasNode): void => {
+    const config = createConfigNode({
+      x: imageNode.x + imageNode.width + NODE_GAP + CONFIG_NODE_SIZE.width / 2,
+      y: imageNode.y + imageNode.height / 2,
+    })
+    mutate(previous => ({
+      ...previous,
+      nodes: [...previous.nodes, config],
+      connections: [...previous.connections, { id: newId('edge'), fromNodeId: imageNode.id, toNodeId: config.id }],
+    }))
+    setSelectedIds(new Set([config.id]))
+    setSelectedConnectionId(null)
+  }, [createConfigNode, mutate])
+
   const updateNodes = useCallback((updater: (nodes: CanvasNode[]) => CanvasNode[]): void => {
     updateDocument(previous => ({ ...previous, nodes: updater(previous.nodes) }))
   }, [updateDocument])
@@ -4194,6 +4210,8 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             />
           </>}      <div className={`${css.hoverToolbar} ${node.type === 'image' && hasImage ? css.hoverToolbarBottom : ''}`} data-toolbar={node.type === 'image' && hasImage ? 'bottom' : 'top'} onPointerDown={event => event.stopPropagation()}>
         {node.type === 'image' && hasImage ? <>
+          <IconButton name="sparkle" label={tt('canvas.generateFromImage')} onClick={() => { createConfigFromImage(node) }} />
+          <span className={css.toolbarDivider} aria-hidden="true" />
           <IconButton name="annotate" label={tt('canvas.annotate')} active={annotating} onClick={() => toggleAnnotate(node)} />
           <IconButton name="sketch" label={tt('mask.title')} active={metadata.editMask !== undefined} disabled={busyLabel !== undefined} onClick={() => setMaskTargetId(node.id)} />
           {metadata.editMask !== undefined ? <IconButton name="eraser" label={tt('mask.remove')} onClick={() => patchNode(node.id, { editMask: undefined })} /> : null}

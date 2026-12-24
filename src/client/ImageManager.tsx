@@ -33,6 +33,8 @@ interface ManagerImage {
   source: ManagerSource
   url: string
   mime: string
+  width?: number
+  height?: number
   prompt: string
   model: string
   meta: string
@@ -139,6 +141,105 @@ export interface ImageManagerProps {
   onAssets: (assets: CanvasAssetRef[]) => void
 }
 
+/** Small in-memory cache of generated thumbnail object URLs (bounded LRU-ish). */
+const thumbnailCache = new Map<string, string>()
+const THUMBNAIL_CACHE_LIMIT = 400
+function rememberThumbnail(sourceUrl: string, objectUrl: string): void {
+  thumbnailCache.set(sourceUrl, objectUrl)
+  if (thumbnailCache.size <= THUMBNAIL_CACHE_LIMIT) return
+  const oldest = thumbnailCache.keys().next().value
+  if (typeof oldest !== 'string' || oldest === sourceUrl) return
+  const oldUrl = thumbnailCache.get(oldest)
+  thumbnailCache.delete(oldest)
+  if (oldUrl !== undefined) URL.revokeObjectURL(oldUrl)
+}
+
+/**
+ * Lazy, downscaled card thumbnail: cards outside the near viewport do not
+ * load anything; visible originals are decoded off-DOM and downscaled to a
+ * small cached WebP so the grid never keeps full-resolution images in the DOM.
+ */
+function ThumbnailImage(props: { item: ManagerImage }): React.JSX.Element {
+  const { item } = props
+  const holderRef = useRef<HTMLDivElement | null>(null)
+  const [src, setSrc] = useState<string | undefined>(() => thumbnailCache.get(item.url))
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const cached = thumbnailCache.get(item.url)
+    if (cached !== undefined) {
+      setSrc(cached)
+      setFailed(false)
+      return
+    }
+    setSrc(undefined)
+    setFailed(false)
+    let disposed = false
+    let observer: IntersectionObserver | undefined
+    const generate = (): void => {
+      if (disposed) return
+      const image = new Image()
+      image.decoding = 'async'
+      image.onerror = () => { if (!disposed) setFailed(true) }
+      image.onload = () => {
+        if (disposed) return
+        try {
+          const sourceWidth = image.naturalWidth || 1
+          const sourceHeight = image.naturalHeight || 1
+          const scale = Math.min(1, 360 / Math.max(sourceWidth, sourceHeight))
+          const width = Math.max(1, Math.round(sourceWidth * scale))
+          const height = Math.max(1, Math.round(sourceHeight * scale))
+          const canvas = document.createElement('canvas')
+          canvas.width = width
+          canvas.height = height
+          const context = canvas.getContext('2d')
+          if (context === null) throw new Error('thumbnail context unavailable')
+          context.drawImage(image, 0, 0, width, height)
+          canvas.toBlob(blob => {
+            if (disposed) return
+            if (blob === null) {
+              setFailed(true)
+              return
+            }
+            const objectUrl = URL.createObjectURL(blob)
+            rememberThumbnail(item.url, objectUrl)
+            setSrc(objectUrl)
+          }, 'image/webp', 0.82)
+        } catch {
+          if (!disposed) setFailed(true)
+        }
+      }
+      image.src = item.url
+    }
+    if (typeof IntersectionObserver !== 'function') {
+      generate()
+    } else {
+      const holder = holderRef.current
+      if (holder === null) {
+        generate()
+      } else {
+        observer = new IntersectionObserver(entries => {
+          if (!entries.some(entry => entry.isIntersecting)) return
+          observer?.disconnect()
+          observer = undefined
+          generate()
+        }, { rootMargin: '240px' })
+        observer.observe(holder)
+      }
+    }
+    return () => {
+      disposed = true
+      observer?.disconnect()
+    }
+  }, [item.url])
+  return <div ref={holderRef} className={css.pickerCardThumb} data-loading={src === undefined && !failed ? '' : undefined}>
+    {src !== undefined
+      ? <img draggable={false} decoding="async" src={src} alt={item.prompt} />
+      : failed
+        ? <img draggable={false} loading="lazy" decoding="async" src={item.url} alt={item.prompt} />
+        : <span className={css.pickerCardThumbPlaceholder} aria-hidden="true"><ImageIcon size={20} strokeWidth={1.4} /></span>}
+  </div>
+}
+
 export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const { api } = props
   const [tab, setTab] = useState<ManagerTab>(props.initialTab ?? 'gallery')
@@ -149,7 +250,6 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
-  const [dimensions, setDimensions] = useState<Record<string, { width: number; height: number }>>({})
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null)
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set())
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
@@ -320,6 +420,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           source: 'gallery',
           url: image.url,
           mime: image.mime,
+          ...image.width === undefined ? {} : { width: image.width },
+          ...image.height === undefined ? {} : { height: image.height },
           prompt: entry.prompt || tt('canvas.untitledWork'),
           model: entry.model,
           meta,
@@ -341,6 +443,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           source: 'history',
           url: image.url,
           mime: image.mime,
+          ...image.width === undefined ? {} : { width: image.width },
+          ...image.height === undefined ? {} : { height: image.height },
           prompt: entry.title || entry.prompt || tt('canvas.untitledWork'),
           model: entry.model,
           meta,
@@ -357,6 +461,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     source: 'temp',
     url: temp.url,
     mime: temp.mime,
+    width: temp.width,
+    height: temp.height,
     prompt: temp.name || tt('canvas.imageManager.uploadedImage'),
     model: '',
     meta: `${temp.width}×${temp.height}`,
@@ -567,13 +673,14 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         if (movedIds.length > 0) setTempItems(await api.tempUploadRemove(movedIds))
         setGalleryContents(await api.galleryContents())
       } else {
-        const movedRefs: GalleryImageRef[] = []
+        // History is the generation log: saving a copy into the library must
+        // leave the original record and image untouched in history.
         for (const item of dialog.items) {
           const entry = item.entry
           if (entry === undefined || item.imageIndex === undefined) continue
           const loaded = await fetchImageData(item.url, item.mime)
           const input: HistoryEntryInput = {
-            id: randomId('history-move'),
+            id: randomId('history-save'),
             createdAt: entry.createdAt,
             mode: entry.mode,
             model: entry.model,
@@ -587,9 +694,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
             ...entry.channel === undefined ? {} : { channel: entry.channel },
           }
           await api.galleryAppend(input, { folderId: targetFolderId, tags: [] })
-          movedRefs.push({ entryId: entry.id, imageIndex: item.imageIndex })
         }
-        if (movedRefs.length > 0) setHistoryEntries(await api.historyRemoveImages(movedRefs))
         setGalleryContents(await api.galleryContents())
       }
       setSelected(new Set())
@@ -611,15 +716,30 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
 
   const addSelectedToCanvas = async (): Promise<void> => {
     if (busy || selectedItems.length === 0) return
-    const items = selectedItems.filter(item => item.source !== 'temp' && item.entry !== undefined && item.imageIndex !== undefined)
+    const items = selectedItems.filter(item => item.source === 'temp'
+      ? item.temp !== undefined
+      : item.entry !== undefined && item.imageIndex !== undefined)
     if (items.length === 0) return
     setBusy(true)
     setError(null)
     try {
       const assets: CanvasAssetRef[] = []
       for (const item of items) {
-        const size = dimensions[item.key] ?? await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
-        assets.push(await api.canvasImport(item.source === 'history' ? 'history' : 'gallery', item.entry!.id, item.imageIndex!, size.width, size.height))
+        if (item.source === 'temp' && item.temp !== undefined) {
+          const loaded = await fetchImageData(item.url, item.mime)
+          const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
+            ? { width: item.width, height: item.height }
+            : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
+          assets.push(await api.canvasUpload(`data:${loaded.mime};base64,${loaded.b64}`, size.width, size.height, {
+            origin: 'upload',
+            originId: item.temp.name || item.prompt,
+          }))
+        } else if (item.entry !== undefined && item.imageIndex !== undefined && item.source !== 'temp') {
+          const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
+            ? { width: item.width, height: item.height }
+            : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
+          assets.push(await api.canvasImport(item.source === 'history' ? 'history' : 'gallery', item.entry.id, item.imageIndex, size.width, size.height))
+        }
       }
       if (assets.length > 0) props.onAssets(assets)
     } catch (caught) {
@@ -775,8 +895,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
       <div className={css.pickerCardQuick}>
         <button
           type="button"
-          title={tt('canvas.imageManager.moveTo')}
-          aria-label={tt('canvas.imageManager.moveTo')}
+          title={item.source === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveTo')}
+          aria-label={item.source === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveTo')}
           disabled={busy}
           onClick={event => { event.stopPropagation(); openMoveDialog([item]) }}
         ><FolderOpen size={12} strokeWidth={1.9} /></button>
@@ -789,16 +909,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           onClick={event => { event.stopPropagation(); askDeleteImages([item]) }}
         ><Trash2 size={12} strokeWidth={1.9} /></button>
       </div>
-      <img
-        draggable={false}
-        src={item.url}
-        alt={item.prompt}
-        onLoad={event => {
-          const image = event.currentTarget
-          const size = { width: image.naturalWidth || 1, height: image.naturalHeight || 1 }
-          setDimensions(previous => previous[item.key] === undefined ? { ...previous, [item.key]: size } : previous)
-        }}
-      />
+      <ThumbnailImage item={item} />
       <span className={css.pickerCardPrompt} title={item.prompt}>{item.prompt}</span>
       {item.meta !== '' ? <small>{item.meta}</small> : null}
     </div>
@@ -811,7 +922,11 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
       : tt('canvas.imageManager.confirmDeleteImages', { count: confirmDialog.items.length })
 
   const selectedCount = selectedItems.length
-  const moveTitle = moveDialog === null ? '' : tt('canvas.imageManager.moveTitle', { count: moveDialog.items.length })
+  const moveTitle = moveDialog === null
+    ? ''
+    : moveDialog.source === 'history'
+      ? tt('canvas.imageManager.saveTitle', { count: moveDialog.items.length })
+      : tt('canvas.imageManager.moveTitle', { count: moveDialog.items.length })
 
   return <div className={css.modalBackdrop} role="dialog" aria-modal="true" aria-label={tt('canvas.imageManager.title')} data-canvas-no-zoom="">
     <section className={`${css.picker} ${css.imageManagerPicker}`}>
@@ -923,18 +1038,18 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           {busy ? tt('canvas.imageManager.busy') : tt('canvas.imageManager.selected', { count: selectedCount })}
         </span>
         <div className={css.managerFooterActions}>
-          {tab !== 'upload' ? <button
+          <button
             type="button"
             className={css.managerButtonPrimary}
             disabled={busy || selectedCount === 0}
             onClick={() => { void addSelectedToCanvas() }}
-          >{tt('canvas.addToCanvas')}</button> : null}
+          >{tt('canvas.addToCanvas')}</button>
           <button
             type="button"
             className={css.managerButton}
             disabled={busy || selectedCount === 0}
             onClick={() => { openMoveDialog(selectedItems) }}
-          >{tab === 'gallery' ? tt('canvas.imageManager.moveTo') : tt('canvas.imageManager.moveToLibrary')}</button>
+          >{tab === 'gallery' ? tt('canvas.imageManager.moveTo') : tab === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveToLibrary')}</button>
           <button
             type="button"
             className={`${css.managerButton} ${css.managerButtonDanger}`}
@@ -982,7 +1097,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
               className={`${css.managerButton} ${css.managerButtonPrimary}`}
               disabled={busy || selectedMoveTarget === null}
               onClick={() => { if (selectedMoveTarget !== null) void moveImagesToFolder(selectedMoveTarget.folderId) }}
-            >{moveDialog.source === 'gallery' ? tt('canvas.imageManager.confirmMove') : tt('canvas.imageManager.confirmAdd')}</button>
+            >{moveDialog.source === 'gallery' ? tt('canvas.imageManager.confirmMove') : moveDialog.source === 'history' ? tt('canvas.imageManager.confirmSave') : tt('canvas.imageManager.confirmAdd')}</button>
           </footer>
         </div>
       </div> : null}
@@ -1022,7 +1137,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           <Eye size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.viewImage')}
         </button>
         <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); openMoveDialog([item]) }}>
-          <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.moveTo')}
+          <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />{contextMenu.item.source === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveTo')}
         </button>
         <button type="button" role="menuitem" className={css.imageManagerContextDanger} onClick={() => { const item = contextMenu.item; setContextMenu(null); askDeleteImages([item]) }}>
           <Trash2 size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.delete')}
