@@ -84,6 +84,24 @@ try {
   assert.equal(gallery.entries[0]!.folderId, undefined)
   await removeGallery(gallery.entries[0]!.id)
 
+  // Renaming one image of a multi-image entry splits its title onto a new
+  // entry without touching the sibling image; a single-image entry renames in place.
+  await appendGallery(entryInput('g2', 2), { folderId: folderA, tags: [] })
+  gallery = await listGalleryContents()
+  assert.equal(gallery.entries.length, 1)
+  gallery = await updateGalleryImages({ action: 'rename', entryId: 'g2', imageIndex: 0, title: '  封面图  ' })
+  assert.equal(gallery.entries.length, 2, 'renaming one image of a multi-image entry splits it')
+  const renamedEntry = gallery.entries.find(entry => entry.title === '封面图')
+  const siblingEntry = gallery.entries.find(entry => entry.id === 'g2')
+  assert.ok(renamedEntry !== undefined && renamedEntry.images.length === 1)
+  assert.equal(renamedEntry.folderId, folderA, 'renamed image stays in its folder')
+  assert.ok(siblingEntry !== undefined && siblingEntry.title === undefined && siblingEntry.images.length === 1)
+  gallery = await updateGalleryImages({ action: 'rename', entryId: renamedEntry.id, imageIndex: 0, title: '新名字' })
+  assert.equal(gallery.entries.find(entry => entry.id === renamedEntry.id)?.title, '新名字')
+  await assert.rejects(() => updateGalleryImages({ action: 'rename', entryId: renamedEntry.id, imageIndex: 0, title: '   ' }), 'empty image name rejected')
+  await removeGallery(renamedEntry.id)
+  await removeGallery(siblingEntry.id)
+
   // 3. History: deleting one image of a multi-image entry keeps the remaining image.
   await appendHistory(entryInput('h1', 2))
   let history = await listHistory()

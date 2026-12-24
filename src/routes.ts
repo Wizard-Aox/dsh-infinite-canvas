@@ -29,6 +29,7 @@ import { imageDataRoot } from './image-storage-path.ts'
 import { appendGallery, clearGallery, GalleryFolderError, listGallery, listGalleryContents, readGalleryImage, removeGallery, updateGalleryFolders, updateGalleryImages, updateGalleryTags } from './gallery-store.ts'
 import { addTempUploads, listTempUploads, readTempUpload, removeTempUploads } from './temp-uploads-store.ts'
 import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryImagesAction, GalleryPlacement, TempUploadedImage } from './protocol.ts'
+import { GALLERY_IMAGE_TITLE_LIMIT } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
 import { IMAGE_PRESETS } from './presets.ts'
@@ -421,6 +422,13 @@ function parseImageRefs(value: unknown): GalleryImageRef[] | undefined {
 
 function parseGalleryImagesAction(body?: Record<string, unknown>): GalleryImagesAction | undefined {
   if (body === undefined) return undefined
+  if (body.action === 'rename') {
+    if (!isFolderId(body.entryId) || typeof body.imageIndex !== 'number' || !Number.isSafeInteger(body.imageIndex) || body.imageIndex < 0) return undefined
+    if (typeof body.title !== 'string') return undefined
+    const title = body.title.trim()
+    if (title === '' || title.length > GALLERY_IMAGE_TITLE_LIMIT) return undefined
+    return { action: 'rename', entryId: body.entryId, imageIndex: body.imageIndex, title }
+  }
   const images = parseImageRefs(body.images)
   if (images === undefined) return undefined
   if (body.action === 'remove') return { action: 'remove', images }

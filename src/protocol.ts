@@ -225,6 +225,7 @@ export const GALLERY_API = {
 } as const
 
 export const GALLERY_FOLDER_NAME_LIMIT = 80
+export const GALLERY_IMAGE_TITLE_LIMIT = 80
 
 export interface GalleryFolder {
   id: string
@@ -264,6 +265,7 @@ export interface GalleryImageRef {
 export type GalleryImagesAction =
   | { action: 'move'; folderId: string | null; images: GalleryImageRef[] }
   | { action: 'remove'; images: GalleryImageRef[] }
+  | { action: 'rename'; entryId: string; imageIndex: number; title: string }
 
 /** Host-side temporary upload area for the image manager. */
 export const TEMP_UPLOAD_API = {
@@ -1456,6 +1458,7 @@ export interface HistoryEntryInput extends EcommerceTaskMeta, IterationMeta {
   mode: GenerateMode
   model: string
   prompt: string
+  title?: string
   size: string
   quality: string
   detail: string

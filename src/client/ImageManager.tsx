@@ -134,6 +134,48 @@ function FolderNameEditor(props: { initial: string; onCommit: (name: string) => 
   />
 }
 
+/** Inline editor for a library image's display name. */
+function ImageNameEditor(props: { initial: string; onCommit: (name: string) => void; onCancel: () => void }): React.JSX.Element {
+  const [value, setValue] = useState(props.initial)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const finished = useRef(false)
+  useEffect(() => {
+    const input = inputRef.current
+    if (input === null) return
+    input.focus()
+    input.select()
+  }, [])
+  const finish = (save: boolean): void => {
+    if (finished.current) return
+    finished.current = true
+    if (save) props.onCommit(value)
+    else props.onCancel()
+  }
+  return <input
+    ref={inputRef}
+    className={css.pickerCardNameInput}
+    value={value}
+    maxLength={80}
+    aria-label={tt('canvas.imageManager.imageName')}
+    onChange={event => setValue(event.target.value)}
+    onClick={event => { event.stopPropagation() }}
+    onDoubleClick={event => { event.stopPropagation() }}
+    onPointerDown={event => { event.stopPropagation() }}
+    onBlur={() => { finish(true) }}
+    onKeyDown={event => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        event.stopPropagation()
+        finish(true)
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        finish(false)
+      }
+    }}
+  />
+}
+
 export interface ImageManagerProps {
   api: ImageGenApi
   initialTab?: ManagerTab
@@ -253,6 +295,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null)
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set())
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
+  const [renamingImageKey, setRenamingImageKey] = useState<string | null>(null)
   const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null)
   const [moveExpanded, setMoveExpanded] = useState<Set<string>>(() => new Set())
   const [selectedMoveTarget, setSelectedMoveTarget] = useState<{ folderId: string | null } | null>(null)
@@ -422,7 +465,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
           mime: image.mime,
           ...image.width === undefined ? {} : { width: image.width },
           ...image.height === undefined ? {} : { height: image.height },
-          prompt: entry.prompt || tt('canvas.untitledWork'),
+          prompt: entry.title || entry.prompt || tt('canvas.untitledWork'),
           model: entry.model,
           meta,
           entry,
@@ -475,6 +518,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const resetTransient = (): void => {
     setSelected(new Set())
     setError(null)
+    setRenamingImageKey(null)
   }
 
   const switchTab = (next: ManagerTab): void => {
@@ -500,7 +544,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   }
 
   const openFolder = (id: string | null): void => {
-    if (renamingFolderId !== null) return
+    if (renamingFolderId !== null || renamingImageKey !== null) return
     setCurrentFolderId(id)
     setSelected(new Set())
   }
@@ -560,6 +604,26 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     try {
       const result = await api.galleryUpdateFolders({ action: 'rename', folderId, name: trimmed })
       setGalleryContents({ entries: result.entries, folders: result.folders })
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const commitImageRename = async (item: ManagerImage, name: string): Promise<void> => {
+    if (item.source !== 'gallery' || item.entry === undefined || item.imageIndex === undefined) return
+    const title = name.trim()
+    if (title === '' || title === item.prompt) {
+      setRenamingImageKey(null)
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await api.galleryRenameImage(item.entry.id, item.imageIndex, title)
+      setGalleryContents(result)
+      setRenamingImageKey(null)
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -862,6 +926,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
 
   const card = (item: ManagerImage): React.JSX.Element => {
     const isSelected = selected.has(item.key)
+    const renaming = item.source === 'gallery' && item.entry !== undefined && renamingImageKey === item.key
     return <div
       key={item.key}
       className={css.pickerCard}
@@ -893,6 +958,13 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     >
       <span className={css.pickerCardMark} aria-hidden="true">{isSelected ? <span className={css.pickerCardMarkDot} /> : null}</span>
       <div className={css.pickerCardQuick}>
+        {item.source === 'gallery' && item.entry !== undefined ? <button
+          type="button"
+          title={tt('canvas.imageManager.renameImage')}
+          aria-label={tt('canvas.imageManager.renameImage')}
+          disabled={busy}
+          onClick={event => { event.stopPropagation(); setContextMenu(null); setRenamingImageKey(item.key) }}
+        ><Pencil size={12} strokeWidth={1.9} /></button> : null}
         <button
           type="button"
           title={item.source === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveTo')}
@@ -910,7 +982,13 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         ><Trash2 size={12} strokeWidth={1.9} /></button>
       </div>
       <ThumbnailImage item={item} />
-      <span className={css.pickerCardPrompt} title={item.prompt}>{item.prompt}</span>
+      {renaming
+        ? <ImageNameEditor
+            initial={item.prompt}
+            onCommit={name => { void commitImageRename(item, name) }}
+            onCancel={() => { setRenamingImageKey(null) }}
+          />
+        : <span className={css.pickerCardPrompt} title={item.prompt}>{item.prompt}</span>}
       {item.meta !== '' ? <small>{item.meta}</small> : null}
     </div>
   }
@@ -1133,6 +1211,9 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         aria-label={tt('canvas.imageManager.imageActions')}
         onPointerDown={event => { event.stopPropagation() }}
       >
+        {contextMenu.item.source === 'gallery' && contextMenu.item.entry !== undefined ? <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); setRenamingImageKey(item.key) }}>
+          <Pencil size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.renameImage')}
+        </button> : null}
         <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); setPreviewItem(item) }}>
           <Eye size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.viewImage')}
         </button>

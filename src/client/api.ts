@@ -352,6 +352,17 @@ export class ImageGenApi {
     return { entries, folders }
   }
 
+  /** Rename one library image; multi-image entries split without copying bytes. */
+  async galleryRenameImage(entryId: string, imageIndex: number, title: string): Promise<GalleryContents> {
+    const response = await fetch(GALLERY_API.images, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'rename', entryId, imageIndex, title }),
+    })
+    const { entries, folders } = await readEnvelope<GalleryContents & { ok: true }>(response)
+    return { entries, folders }
+  }
+
   /** Remove one gallery entry by id. */
   async galleryRemove(id: string): Promise<HistoryEntry[]> {
     const response = await fetch(GALLERY_API.remove, {

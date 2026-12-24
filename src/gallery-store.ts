@@ -12,7 +12,7 @@ import { promises as fs } from 'node:fs'
 import { pickImageMetadata } from './image-metadata.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { GALLERY_FOLDER_NAME_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryFolderResult, type GalleryImageRef, type GalleryImagesAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
+import { GALLERY_FOLDER_NAME_LIMIT, GALLERY_IMAGE_TITLE_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryFolderResult, type GalleryImageRef, type GalleryImagesAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
 import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
@@ -29,7 +29,7 @@ export interface GalleryAppendResult {
 }
 
 export class GalleryFolderError extends Error {
-  readonly code: 'gallery-folder-name' | 'gallery-folder-duplicate' | 'gallery-folder-missing' | 'gallery-entry-missing' | 'gallery-image-missing'
+  readonly code: 'gallery-folder-name' | 'gallery-folder-duplicate' | 'gallery-folder-missing' | 'gallery-entry-missing' | 'gallery-image-missing' | 'gallery-image-title'
 
   constructor(code: GalleryFolderError['code'], message: string) {
     super(message)
@@ -69,6 +69,8 @@ interface StoredEntry {
   mode: GenerateMode
   model: string
   prompt: string
+  /** User-edited display name; absent means the prompt is used. */
+  title?: string
   size: string
   quality: string
   detail: string
@@ -275,6 +277,7 @@ function isStoredEntry(value: unknown): value is StoredEntry {
     && (entry.slotKey === undefined || typeof entry.slotKey === 'string')
     && (entry.slotLabel === undefined || typeof entry.slotLabel === 'string')
     && typeof entry.prompt === 'string'
+    && (entry.title === undefined || typeof entry.title === 'string')
     && Array.isArray(entry.images)
     && entry.images.every(image => {
       if (image === null || typeof image !== 'object') return false
@@ -298,6 +301,7 @@ function toWire(entry: StoredEntry): HistoryEntry {
     mode: entry.mode,
     model: entry.model,
     prompt: entry.prompt,
+    ...entry.title === undefined ? {} : { title: entry.title },
     size: entry.size,
     quality: entry.quality,
     detail: entry.detail,
@@ -384,6 +388,7 @@ export async function appendGallery(input: HistoryEntryInput, placement?: Galler
       mode: input.mode,
       model: input.model,
       prompt: input.prompt,
+      ...input.title === undefined ? {} : { title: input.title },
       size: input.size,
       quality: input.quality,
       detail: input.detail,
@@ -510,6 +515,37 @@ export async function updateGalleryFolders(request: GalleryFolderAction): Promis
 export async function updateGalleryImages(request: GalleryImagesAction): Promise<GalleryContents> {
   return mutateGallery(async () => {
     const index = await readIndex()
+    if (request.action === 'rename') {
+      const entry = index.entries.find(candidate => candidate.id === request.entryId)
+      if (entry === undefined) throw new GalleryFolderError('gallery-entry-missing', 'The gallery image no longer exists')
+      if (!Number.isSafeInteger(request.imageIndex) || request.imageIndex < 0 || request.imageIndex >= entry.images.length) {
+        throw new GalleryFolderError('gallery-image-missing', 'The selected gallery image no longer exists')
+      }
+      const title = request.title.trim()
+      if (title === '' || title.length > GALLERY_IMAGE_TITLE_LIMIT) {
+        throw new GalleryFolderError('gallery-image-title', 'Invalid gallery image name')
+      }
+      if (entry.images.length === 1) {
+        entry.title = title
+      } else {
+        // Titles belong to one image: take the renamed image out of a
+        // multi-image entry without copying bytes or touching its sibling.
+        const renamedImages = entry.images.filter((_, position) => position === request.imageIndex)
+        entry.images = entry.images.filter((_, position) => position !== request.imageIndex)
+        if (request.imageIndex === 0) delete entry.hash
+        const renamedEntry: StoredEntry = {
+          ...entry,
+          id: randomUUID(),
+          title,
+          images: renamedImages,
+          hash: undefined,
+        }
+        delete renamedEntry.hash
+        index.entries.unshift(renamedEntry)
+      }
+      await writeIndex(index)
+      return { entries: index.entries.map(toWire), folders: index.folders }
+    }
     const grouped = new Map<string, Set<number>>()
     for (const ref of request.images) {
       if (!Number.isSafeInteger(ref.imageIndex) || ref.imageIndex < 0) throw new GalleryFolderError('gallery-image-missing', 'Invalid gallery image reference')
