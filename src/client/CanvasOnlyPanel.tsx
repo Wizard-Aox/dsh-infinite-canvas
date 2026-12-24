@@ -251,7 +251,7 @@ function CanvasRuntimeHost({ api, scope }: { api: ImageGenApi; scope: ImageGenSc
         history={feed.history}
         gallery={feed.gallery}
         tasks={feed.tasks}
-        onOpenSettings={() => { openImageGenConfig() }}
+        onOpenSettings={(kind) => { openImageGenConfig(kind === 'enhancement' ? 'prompt' : 'channels') }}
       />
     </div>
   )

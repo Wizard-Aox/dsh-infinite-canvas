@@ -1029,6 +1029,88 @@ function PolishMenu(props: {
   </>, globalThis.document.body)
 }
 
+interface PromptEnhanceDialogState {
+  requestId: number
+  nodeId: string
+  nodeTitle: string
+  original: string
+  enhanced: string | null
+  loading: boolean
+  error: string | null
+}
+
+/**
+ * Comparison window for prompt enhancement. The config-node prompt is only
+ * replaced when the user explicitly confirms "apply"; closing, Escape or
+ * keeping the original prompt leaves the draft untouched.
+ */
+function PromptEnhanceDialog(props: {
+  state: PromptEnhanceDialogState
+  onRetry: () => void
+  onApply: () => void
+  onClose: () => void
+}): React.JSX.Element {
+  const { state } = props
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.stopImmediatePropagation()
+      props.onClose()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => { window.removeEventListener('keydown', onKeyDown, true) }
+  }, [props.onClose])
+  const ready = state.enhanced !== null && state.enhanced.trim() !== '' && !state.loading && state.error === null
+  return createPortal(<>
+    <div className={css.enhanceScrim} onPointerDown={props.onClose} />
+    <div className={css.enhanceDialog} role="dialog" aria-modal="true" aria-label={tt('canvas.promptEnhance.title')}>
+      <header className={css.enhanceHeader}>
+        <span className={css.enhanceHeading}>
+          <span className={css.enhanceIcon}><ToolbarIcon name="sparkle" size={16} /></span>
+          <span className={css.enhanceTitleGroup}>
+            <strong>{tt('canvas.promptEnhance.title')}</strong>
+            <small title={state.nodeTitle}>{tt('canvas.promptEnhance.subtitle')}</small>
+          </span>
+        </span>
+        <button type="button" className={css.skillMenuClose} aria-label={tt('canvas.close')} title={tt('canvas.close')} onClick={props.onClose}>
+          <ToolbarIcon name="close" size={14} />
+        </button>
+      </header>
+      <div className={css.enhanceBody}>
+        <section className={css.enhancePane} data-side="original" aria-label={tt('canvas.promptEnhance.original')}>
+          <div className={css.enhancePaneHeader}>
+            <span className={css.enhancePaneTitle}>{tt('canvas.promptEnhance.original')}</span>
+            <span className={css.enhancePaneMeta}>{tt('canvas.promptEnhance.chars', { count: state.original.length })}</span>
+          </div>
+          <div className={css.enhanceText} data-side="original">{state.original}</div>
+        </section>
+        <section className={css.enhancePane} data-side="enhanced" aria-label={tt('canvas.promptEnhance.enhanced')}>
+          <div className={css.enhancePaneHeader}>
+            <span className={css.enhancePaneTitle}>{tt('canvas.promptEnhance.enhanced')}</span>
+            {!state.loading ? <button type="button" className={css.enhanceRetry} onClick={props.onRetry}>
+              <ToolbarIcon name="redo" size={12} />{tt('canvas.promptEnhance.retry')}
+            </button> : null}
+          </div>
+          <div className={css.enhanceText} data-side="enhanced" aria-busy={state.loading}>
+            {state.loading
+              ? <div className={css.enhanceLoading} role="status"><span className={css.nodeSpinner} aria-hidden="true" /><span>{tt('canvas.promptEnhance.loading')}</span></div>
+              : state.error !== null
+                ? <div className={css.enhanceError} role="alert">{state.error}</div>
+                : <>{state.enhanced}</>}
+          </div>
+        </section>
+      </div>
+      <footer className={css.enhanceFooter}>
+        <p className={css.enhanceHint}>{tt('canvas.promptEnhance.hint')}</p>
+        <div className={css.enhanceActions}>
+          <button type="button" className={css.enhanceCancel} onClick={props.onClose}>{tt('canvas.promptEnhance.keepOriginal')}</button>
+          <button type="button" className={css.enhanceApply} disabled={!ready} onClick={props.onApply}>{tt('canvas.promptEnhance.apply')}</button>
+        </div>
+      </footer>
+    </div>
+  </>, globalThis.document.body)
+}
+
 /** Live skill-run card rendered as an ephemeral canvas node. It is not part of
  *  the document: it appears the moment a run is queued (wired to its source
  *  node with an animated edge), reports the host's progress phases, and hands
@@ -1486,6 +1568,9 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
 
   // Floating generation composer state.
   const [composerPrompt, setComposerPrompt] = useState('')
+  /** Prompt-enhancement comparison dialog; null when closed. */
+  const [enhanceDialog, setEnhanceDialog] = useState<PromptEnhanceDialogState | null>(null)
+  const enhanceRequestRef = useRef(0)
   const initialComposerChoice = resolveModelChoice(modelGroups, undefined, defaultChannelId)
   const [composerModel, setComposerModel] = useState(initialComposerChoice.model)
   const [composerChannelId, setComposerChannelId] = useState(initialComposerChoice.channelId)
@@ -3273,6 +3358,87 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     setComposerModel(remembered.model)
   }, [composerTarget, document, defaultChannelId, modelGroups, composerChannelId, composerModel])
 
+  // ------------------------------------------------------ prompt enhance
+
+  /** Run one enhancement request; stale responses are ignored once a dialog
+   *  was closed, retried or replaced. */
+  const requestPromptEnhance = (requestId: number, original: string): void => {
+    void api.enhancePrompt(original).then(enhanced => {
+      const next = enhanced.trim()
+      setEnhanceDialog(current => current !== null && current.requestId === requestId
+        ? {
+            ...current,
+            enhanced: next === '' ? null : next,
+            loading: false,
+            error: next === '' ? tt('canvas.promptEnhance.failed') : null,
+          }
+        : current)
+    }).catch(caught => {
+      setEnhanceDialog(current => current !== null && current.requestId === requestId
+        ? { ...current, enhanced: null, loading: false, error: errorMessage(caught) || tt('canvas.promptEnhance.failed') }
+        : current)
+    })
+  }
+
+  /** Open the comparison window for one config node's current draft. */
+  const openPromptEnhance = (node: CanvasNode): void => {
+    if (node.type !== 'config') return
+    if (!promptReady) {
+      setError(tt('canvas.promptEnhance.notConfigured'))
+      onOpenSettings?.('enhancement')
+      return
+    }
+    const current = documentRef.current
+    if (current === null) return
+    const metadata = nodeMetadata(node)
+    const draft = composerTarget?.id === node.id
+      ? composerPrompt
+      : (typeof metadata.prompt === 'string' ? metadata.prompt : '')
+    let original = draft.trim()
+    if (original === '') {
+      // Match generation semantics: an empty composer falls back to directly
+      // connected (non-annotation) text nodes.
+      original = current.connections
+        .filter(connection => connection.toNodeId === node.id)
+        .map(connection => current.nodes.find(candidate => candidate.id === connection.fromNodeId))
+        .filter((candidate): candidate is CanvasNode => candidate !== undefined)
+        .filter(candidate => candidate.type === 'text' && nodeMetadata(candidate).annotation === undefined && (nodeMetadata(candidate).text ?? '').trim() !== '')
+        .map(candidate => nodeMetadata(candidate).text!.trim())
+        .join('\n')
+    }
+    if (original === '') {
+      setError(tt('canvas.promptEnhance.empty'))
+      return
+    }
+    const requestId = ++enhanceRequestRef.current
+    setSelectedIds(new Set([node.id]))
+    setSelectedConnectionId(null)
+    setEnhanceDialog({ requestId, nodeId: node.id, nodeTitle: node.title, original, enhanced: null, loading: true, error: null })
+    requestPromptEnhance(requestId, original)
+  }
+
+  const retryPromptEnhance = (): void => {
+    if (enhanceDialog === null) return
+    const requestId = ++enhanceRequestRef.current
+    setEnhanceDialog({ ...enhanceDialog, requestId, enhanced: null, loading: true, error: null })
+    requestPromptEnhance(requestId, enhanceDialog.original)
+  }
+
+  const closePromptEnhance = (): void => {
+    enhanceRequestRef.current += 1
+    setEnhanceDialog(null)
+  }
+
+  /** Apply only on explicit confirmation; otherwise the draft stays intact. */
+  const applyPromptEnhance = (): void => {
+    const dialog = enhanceDialog
+    if (dialog === null || dialog.loading || dialog.error !== null || dialog.enhanced === null || dialog.enhanced.trim() === '') return
+    const enhanced = dialog.enhanced.trim()
+    patchNode(dialog.nodeId, { prompt: enhanced })
+    if (composerTarget?.id === dialog.nodeId) setComposerPrompt(enhanced)
+    setEnhanceDialog(null)
+  }
+
   // Transient success notices (background removal / layer split).
   useEffect(() => {
     if (notice === null) return
@@ -3915,6 +4081,16 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       </div> : null}
       {isConfig ? <div className={css.configLinks} data-config-links={node.id}>
         <span className={css.composerChip}>{tt('canvas.composerLinked', { count: (document?.connections ?? []).filter(connection => connection.toNodeId === node.id).length })}</span>
+        <button
+          type="button"
+          className={css.configEnhance}
+          disabled={busyLabel !== undefined}
+          title={tt('canvas.promptEnhance.entryHint')}
+          onPointerDown={event => { event.stopPropagation() }}
+          onClick={event => { event.stopPropagation(); openPromptEnhance(node) }}
+        >
+          <ToolbarIcon name="sparkle" size={13} />{tt('canvas.promptEnhance.button')}
+        </button>
       </div> : null}
       {isConfig
         ? <p className={css.configHint}>{tt('canvas.configHint')}</p>
@@ -4774,6 +4950,13 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       onSaveConfig={saveSkillValues}
       onApplyConfig={applySkillValues}
       onClose={() => { setSkillLibraryOpen(false); setLibraryFocusSkill('') }}
+    /> : null}
+
+    {enhanceDialog !== null ? <PromptEnhanceDialog
+      state={enhanceDialog}
+      onRetry={retryPromptEnhance}
+      onApply={applyPromptEnhance}
+      onClose={closePromptEnhance}
     /> : null}
 
     {error !== null ? <div className={css.errorToast} role="status" data-canvas-no-zoom="">

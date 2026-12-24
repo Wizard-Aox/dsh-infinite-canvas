@@ -13,7 +13,7 @@ export const IMAGE_GEN_SECTION_ID = 'dsh-imagegen'
 export const OPEN_IMAGE_GEN_CONFIG_EVENT = 'dsh-imagegen:open-config'
 
 /** Settings groups an in-app prompt may reveal. */
-export type ImageGenConfigSection = 'channels'
+export type ImageGenConfigSection = 'channels' | 'prompt'
 
 /** Ask the host to open Settings and select the dsh-imagegen section. */
 let requestedSection: ImageGenConfigSection | undefined
