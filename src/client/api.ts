@@ -4,8 +4,8 @@
  */
 
 import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type TemplateCase, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample, type UpdateInfo } from '../protocol.ts'
-import { SHARE_API } from '../protocol.ts'
-import type { GalleryContents, GalleryFolderAction, GalleryPlacement } from '../protocol.ts'
+import { SHARE_API, TEMP_UPLOAD_API } from '../protocol.ts'
+import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryPlacement, TempUploadedImage } from '../protocol.ts'
 import { activeImageGenLanguage } from './helpers.ts'
 
 /** Error carrying the route's JSON error message. */
@@ -216,6 +216,17 @@ export class ImageGenApi {
     return body.entries
   }
 
+  /** Remove individual images from history entries. */
+  async historyRemoveImages(images: readonly GalleryImageRef[]): Promise<HistoryEntry[]> {
+    const response = await fetch(HISTORY_API.images, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', images }),
+    })
+    const body = await readEnvelope<{ ok: true; entries: HistoryEntry[] }>(response)
+    return body.entries
+  }
+
   /** Clear the entire history. */
   async historyClear(): Promise<HistoryEntry[]> {
     const response = await fetch(HISTORY_API.clear, { method: 'POST' })
@@ -309,11 +320,33 @@ export class ImageGenApi {
     return { entries: body.entries, added: body.added }
   }
 
-  async galleryUpdateFolders(action: GalleryFolderAction): Promise<GalleryContents> {
+  async galleryUpdateFolders(action: GalleryFolderAction): Promise<GalleryFolderResult> {
     const response = await fetch(GALLERY_API.folders, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(action),
+    })
+    const { entries, folders, folder } = await readEnvelope<GalleryFolderResult & { ok: true }>(response)
+    return { entries, folders, ...folder === undefined ? {} : { folder } }
+  }
+
+  /** Move individual gallery images into a folder (null = library root). */
+  async galleryMoveImages(images: readonly GalleryImageRef[], folderId: string | null): Promise<GalleryContents> {
+    const response = await fetch(GALLERY_API.images, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'move', folderId, images }),
+    })
+    const { entries, folders } = await readEnvelope<GalleryContents & { ok: true }>(response)
+    return { entries, folders }
+  }
+
+  /** Remove individual gallery images. */
+  async galleryRemoveImages(images: readonly GalleryImageRef[]): Promise<GalleryContents> {
+    const response = await fetch(GALLERY_API.images, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', images }),
     })
     const { entries, folders } = await readEnvelope<GalleryContents & { ok: true }>(response)
     return { entries, folders }
@@ -340,6 +373,32 @@ export class ImageGenApi {
   async gallerySetTags(id: string, tags: string[]): Promise<HistoryEntry[]> {
     const response = await fetch(GALLERY_API.tags, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, tags }) })
     return (await readEnvelope<{ ok: true; entries: HistoryEntry[] }>(response)).entries
+  }
+
+  /** List the image manager's temporary upload area. */
+  async tempUploadList(): Promise<TempUploadedImage[]> {
+    const response = await fetch(TEMP_UPLOAD_API.list, { method: 'POST' })
+    return (await readEnvelope<{ ok: true; items: TempUploadedImage[] }>(response)).items
+  }
+
+  /** Add one local image to the temporary upload area. */
+  async tempUpload(dataUrl: string, name: string, width: number, height: number): Promise<TempUploadedImage[]> {
+    const response = await fetch(TEMP_UPLOAD_API.upload, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dataUrl, name, width, height }),
+    })
+    return (await readEnvelope<{ ok: true; items: TempUploadedImage[] }>(response)).items
+  }
+
+  /** Remove images from the temporary upload area. */
+  async tempUploadRemove(ids: readonly string[]): Promise<TempUploadedImage[]> {
+    const response = await fetch(TEMP_UPLOAD_API.remove, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    return (await readEnvelope<{ ok: true; items: TempUploadedImage[] }>(response)).items
   }
 
   async canvasList(): Promise<CanvasSummary[]> {

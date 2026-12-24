@@ -21,6 +21,7 @@ import { PosterEditor } from './PosterEditor.tsx'
 import { MaskEditor } from './MaskEditor.tsx'
 import { compositeMaskedResult } from './image-ops.ts'
 import { ModelPicker, resolveModelChoice, type ModelPickerValue } from './ModelPicker.tsx'
+import { ImageManager } from './ImageManager.tsx'
 import type { ImageModelGroup } from './settings-scope.ts'
 import { CanvasFileBody, CanvasFileOverlay, fileKindLabel, fileKindOfAsset, fileSizeLabel } from './CanvasFilePreview.tsx'
 import { DotFieldBackground, DotGridBackground, FaultyTerminalBackground, FloatingLinesBackground, FlowBackground, GalaxyBackground, LiquidEtherBackground, ShapeGridBackground, SilkBackground, WavesBackground } from './CanvasBackgrounds.tsx'
@@ -1406,26 +1407,22 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const posterOpenRef = useRef(false)
   posterOpenRef.current = posterTarget !== null
   const [backgroundMenu, setBackgroundMenu] = useState<Point | null>(null)
-  const [imageMenu, setImageMenu] = useState<Point | null>(null)
   const menuCloseTimer = useRef<number | null>(null)
   const clearMenuCloseTimer = (): void => {
     if (menuCloseTimer.current !== null) { window.clearTimeout(menuCloseTimer.current); menuCloseTimer.current = null }
   }
   const scheduleMenuClose = useCallback((): void => {
     clearMenuCloseTimer()
-    menuCloseTimer.current = window.setTimeout(() => { setBackgroundMenu(null); setImageMenu(null) }, 280)
+    menuCloseTimer.current = window.setTimeout(() => { setBackgroundMenu(null) }, 280)
   }, [])
-  /** Open one dock menu anchored to its button (root-relative) and close the
-   *  other: the two menus are mutually exclusive. */
-  const openDockMenu = useCallback((kind: 'image' | 'background', button: HTMLElement): void => {
+  /** Open the background dock menu anchored to its button (root-relative). */
+  const openDockMenu = useCallback((button: HTMLElement): void => {
     clearMenuCloseTimer()
     const bounds = button.getBoundingClientRect()
     const rootRect = rootRef.current?.getBoundingClientRect()
     const screen: Point = { x: bounds.left + bounds.width / 2 - (rootRect?.left ?? 0), y: bounds.top - (rootRect?.top ?? 0) }
-    if (kind === 'image') { setImageMenu(screen); setBackgroundMenu(null) }
-    else { setBackgroundMenu(screen); setImageMenu(null) }
+    setBackgroundMenu(screen)
   }, [])
-  const [pickerTab, setPickerTab] = useState<'upload' | 'history' | 'gallery' | 'generate'>('upload')
   /** Canvas file nodes: the hidden file input plus the skill catalog overlay. */
   const fileUploadRef = useRef<HTMLInputElement>(null)
   const [fileTargetNodeId, setFileTargetNodeId] = useState<string | null>(null)
@@ -2174,7 +2171,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
 
   const openSkillMenu = useCallback((node: CanvasNode, anchor: { x: number; y: number }): void => {
     if (!selectedIdsRef.current.has(node.id)) setSelectedIds(new Set([node.id]))
-    setContextMenu(null); setCreateMenu(null); setImageMenu(null); setBackgroundMenu(null); setNodeAddMenu(null)
+    setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setNodeAddMenu(null)
     setSkillMenu({ screen: anchor, nodeId: node.id })
     void loadSkillCatalog()
   }, [loadSkillCatalog])
@@ -3469,7 +3466,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       if (documentRef.current === null) return
       const mod = event.ctrlKey || event.metaKey
       if (event.key === 'Escape') {
-        setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setImageMenu(null); setNodeAddMenu(null)
+        setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setNodeAddMenu(null)
         setColorPickerNodeId(null)
         // Esc leaves the 标注 tool first, then clears the selection.
         if (annotateNodeId !== null) { setAnnotateNodeId(null); setAnnotationDraft(null); return }
@@ -3566,7 +3563,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const onViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const target = event.target instanceof Element ? event.target : null
     setContextMenu(null); setCreateMenu(null); setNodeAddMenu(null)
-    if (!target?.closest('[data-canvas-no-zoom]')) { setBackgroundMenu(null); setImageMenu(null) }
+    if (!target?.closest('[data-canvas-no-zoom]')) { setBackgroundMenu(null) }
     const isBackground = target?.closest('[data-node-id],[data-connection-hit]') === null
     const shouldPan = event.button === 1 || (event.button === 0 && (tool === 'pan' || temporaryPanTool) && isBackground)
     if (shouldPan) {
@@ -4669,15 +4666,13 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           <IconButton name="pan" size={18} label={tt('canvas.toolPan')} active={tool === 'pan'} onClick={() => setTool('pan')} />
         </div>
         <span className={css.dockDivider} aria-hidden="true" />
-        <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.addImage')}>
+        <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.imageManager.title')}>
           <IconButton
             name="image"
             size={18}
-            label={tt('canvas.addImage')}
-            active={imageMenu !== null}
-            onClick={event => openDockMenu('image', event.currentTarget)}
-            onMouseEnter={event => openDockMenu('image', event.currentTarget)}
-            onMouseLeave={scheduleMenuClose}
+            label={tt('canvas.imageManager.title')}
+            active={pickerOpen}
+            onClick={() => { setPickerOpen(true) }}
           />
         </div>
         <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.addText')}>
@@ -4713,8 +4708,8 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             size={18}
             label={tt('canvas.background')}
             active={backgroundMenu !== null}
-            onClick={event => openDockMenu('background', event.currentTarget)}
-            onMouseEnter={event => openDockMenu('background', event.currentTarget)}
+            onClick={event => openDockMenu(event.currentTarget)}
+            onMouseEnter={event => openDockMenu(event.currentTarget)}
             onMouseLeave={scheduleMenuClose}
           />
         </div>
@@ -4731,19 +4726,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       </div>
     </div>
 
-    {imageMenu !== null ? <div
-      className={css.backgroundMenu}
-      style={{ left: imageMenu.x, top: imageMenu.y - 10 }}
-      data-canvas-no-zoom=""
-      role="menu"
-      onMouseEnter={clearMenuCloseTimer}
-      onMouseLeave={scheduleMenuClose}
-    >
-      <button type="button" role="menuitem" onClick={() => { imageFileRef.current?.click(); setImageMenu(null) }}>{tt('canvas.imageMenuUpload')}</button>
-      <button type="button" role="menuitem" onClick={() => { setPickerTab('gallery'); setPickerOpen(true); setImageMenu(null) }}>{tt('canvas.imageMenuAssets')}</button>
-      <button type="button" role="menuitem" onClick={() => { setPickerTab('history'); setPickerOpen(true); setImageMenu(null) }}>{tt('canvas.imageMenuHistory')}</button>
-      <button type="button" role="menuitem" onClick={() => { setPickerTab('generate'); setPickerOpen(true); setImageMenu(null) }}>{tt('canvas.imageMenuGenerate')}</button>
-    </div> : null}
     <input
       ref={imageFileRef}
       type="file"
@@ -4971,31 +4953,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       />
     })() : null}
 
-    {pickerOpen ? <ImagePicker
+    {pickerOpen ? <ImageManager
       api={api}
-      history={history}
-      gallery={gallery}
-      modelGroups={modelGroups}
-      defaultChannelId={defaultChannelId}
-      canvasId={document?.id ?? ''}
-      connected={connected}
-      connectedChannelIds={connectedChannelIds}
-      initialTab={pickerTab}
-      onClose={() => setPickerOpen(false)}
+      initialTab="gallery"
+      onClose={() => { setPickerOpen(false) }}
       onAssets={assets => { addAssets(assets); setPickerOpen(false) }}
-      onTask={task => {
-        if (document === null) return
-        const center = canvasCenter()
-        const size = nodeSizeFromRatio(task.request.size, IMAGE_NODE_SIZE)
-        const node: CanvasNode = {
-          id: newId('node'), type: 'image', title: tt('canvas.imageNode'),
-          x: Math.round(center.x - size.width / 2), y: Math.round(center.y - size.height / 2),
-          width: size.width, height: size.height,
-          metadata: { status: 'generating', prompt: task.request.prompt, model: task.request.model, ...(task.request.channelId === undefined ? {} : { channelId: task.request.channelId }), size: task.request.size, quality: task.request.quality, taskId: task.id, sourceNodeId: task.request.canvas?.sourceNodeId },
-        }
-        placeNewNode(node)
-        setPickerOpen(false)
-      }}
     /> : null}
   </section>
 }
@@ -5230,79 +5192,4 @@ function SketchBoard(props: {
       </div>
     </div>
   </div>
-}
-
-function ImagePicker(props: {
-  api: ImageGenApi
-  history: HistoryEntry[]
-  gallery: HistoryEntry[]
-  modelGroups: ImageModelGroup[]
-  defaultChannelId?: string
-  canvasId: string
-  connected: boolean
-  connectedChannelIds?: ReadonlySet<string>
-  initialTab?: 'upload' | 'history' | 'gallery' | 'generate'
-  onClose: () => void
-  onAssets: (assets: CanvasAssetRef[]) => void
-  onTask: (task: GenerationTask) => void
-}): React.JSX.Element {
-  const { api, history, gallery, modelGroups, defaultChannelId, canvasId, connected, connectedChannelIds, onClose, onAssets } = props
-  const [tab, setTab] = useState<'upload' | 'history' | 'gallery' | 'generate'>(props.initialTab ?? 'upload')
-  const [selected, setSelected] = useState<string[]>([])
-  const [dimensions, setDimensions] = useState<Record<string, { width: number; height: number }>>({})
-  const [prompt, setPrompt] = useState('')
-  const initialChoice = resolveModelChoice(modelGroups, undefined, defaultChannelId)
-  const [model, setModel] = useState(initialChoice.model)
-  const [channelId, setChannelId] = useState(initialChoice.channelId)
-  const pickerGroupsKey = modelGroups.map(group => `${group.id}:${group.models.join(',')}`).join('|')
-  useEffect(() => {
-    const next = resolveModelChoice(modelGroups, { channelId, model }, defaultChannelId)
-    setChannelId(next.channelId)
-    setModel(next.model)
-  }, [pickerGroupsKey, defaultChannelId])
-
-  const [size, setSize] = useState('auto')
-  const [quality, setQuality] = useState('auto')
-  const [busy, setBusy] = useState(false)
-  const toggle = (key: string): void => setSelected(previous => previous.includes(key) ? previous.filter(item => item !== key) : [...previous, key])
-  const items = (tab === 'history' ? history : gallery).flatMap(entry => entry.images.map((image, index) => ({ key: `${entry.id}:${index}`, entry, image, index })))
-  const uploadFiles = (files: File[]): void => {
-    setBusy(true)
-    void Promise.all(files.map(async file => {
-      const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error('读取图片失败')); reader.readAsDataURL(file) })
-      const sizeOf = await readImageSize(dataUrl)
-      return api.canvasUpload(dataUrl, sizeOf.width, sizeOf.height, { origin: 'upload', originId: file.name })
-    })).then(assets => { onAssets(assets) }).catch(() => {}).finally(() => setBusy(false))
-  }
-  const addSelected = async (): Promise<void> => {
-    setBusy(true)
-    try {
-      const assets: CanvasAssetRef[] = []
-      for (const key of selected) {
-        const [entryId, indexText] = key.split(':'); const index = Number(indexText); const item = items.find(candidate => candidate.key === key)
-        if (entryId === undefined || item === undefined) continue
-        const sizeOf = dimensions[key] ?? await readImageSize(item.image.url).catch(() => ({ width: 1024, height: 1024 }))
-        assets.push(await api.canvasImport(tab === 'history' ? 'history' : 'gallery', entryId, index, sizeOf.width, sizeOf.height))
-      }
-      if (assets.length > 0) onAssets(assets)
-    } finally { setBusy(false) }
-  }
-  const generate = async (): Promise<void> => {
-    if (!(connectedChannelIds?.has(channelId) ?? connected) || prompt.trim() === '') return
-    setBusy(true)
-    try {
-      const choice = resolveModelChoice(modelGroups, { channelId, model }, defaultChannelId)
-      const task = await api.taskSubmit({ mode: 'text', model: choice.model, prompt: prompt.trim(), size, quality, n: 1, detail: '', ...(choice.channelId === '' ? {} : { channelId: choice.channelId }), canvas: { canvasId } })
-      props.onTask(task)
-    } finally { setBusy(false) }
-  }
-  return <div className={css.modalBackdrop} role="dialog" aria-modal="true" data-canvas-no-zoom=""><section className={css.picker}>
-    <header className={css.pickerHeader}><strong>{tt('canvas.addImage')}</strong><button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} onClick={onClose}>×</button></header>
-    <nav className={css.pickerTabs} role="tablist">{(['upload', 'history', 'gallery', 'generate'] as const).map(item => <button key={item} type="button" role="tab" aria-selected={tab === item} data-active={tab === item ? '' : undefined} onClick={() => { setTab(item); setSelected([]) }}>{item === 'upload' ? tt('canvas.tabUpload') : item === 'history' ? tt('canvas.tabHistory') : item === 'gallery' ? tt('canvas.tabGallery') : tt('canvas.tabGenerate')}</button>)}</nav>
-    <div className={css.pickerBody}>
-      {tab === 'upload' ? <label className={css.uploadBox} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); const files = [...(event.dataTransfer.files ?? [])].filter(file => file.type.startsWith('image/')); if (files.length === 0) return; uploadFiles(files) }}><input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple disabled={busy} onChange={event => { const files = [...(event.target.files ?? [])]; if (files.length > 0) uploadFiles(files) }} /><span className={css.uploadIcon}><ToolbarIcon name="image" /></span><strong>{tt('canvas.dropHint')}</strong><small>{tt('canvas.dropSub')}</small></label> : null}
-      {(tab === 'history' || tab === 'gallery') ? <><div className={css.pickerGrid}>{items.map(item => <button key={item.key} type="button" role="option" aria-selected={selected.includes(item.key)} className={css.pickerCard} data-selected={selected.includes(item.key) ? '' : undefined} onClick={() => toggle(item.key)}><img draggable={false} src={item.image.url} alt={item.entry.prompt} onLoad={event => { const image = event.currentTarget; setDimensions(previous => ({ ...previous, [item.key]: { width: image.naturalWidth || 1, height: image.naturalHeight || 1 } })) }} /><span className={css.pickerCardPrompt}>{item.entry.prompt || tt('canvas.untitledWork')}</span><small>{item.entry.model} · {item.index + 1}/{item.entry.images.length}</small></button>)}</div><footer className={css.pickerFooter}><span>{tt('canvas.picked', { count: selected.length })}</span><button type="button" disabled={busy || selected.length === 0} onClick={() => { void addSelected() }}>{tt('canvas.addToCanvas')}</button></footer></> : null}
-      {tab === 'generate' ? <div className={css.generateForm}><textarea value={prompt} onChange={event => setPrompt(event.target.value)} placeholder={tt('canvas.composerPlaceholder')} /><ModelPicker groups={modelGroups} value={{ channelId, model }} channelLabel={tt('model.channel')} modelLabel={tt('model.label')} channelPlaceholder={tt('model.channelPlaceholder')} emptyLabel={tt('canvas.modelPlaceholder')} ariaLabel={tt('canvas.model')} onChange={choice => { setChannelId(choice.channelId); setModel(choice.model) }} /><div className={css.inspectorRow}><ComposerSelect value={size} options={[{ value: 'auto', label: tt('canvas.sizeAuto') }, { value: '1:1', label: '1:1' }, { value: '3:4', label: '3:4' }, { value: '16:9', label: '16:9' }, { value: '9:16', label: '9:16' }]} ariaLabel={tt('canvas.size')} onChange={setSize} /><ComposerSelect value={quality} options={[{ value: 'auto', label: tt('canvas.qualityAuto') }, { value: '1k', label: '1K' }, { value: '2k', label: '2K' }, { value: '4k', label: '4K' }]} ariaLabel={tt('canvas.quality')} onChange={setQuality} /></div><button type="button" disabled={!(connectedChannelIds?.has(channelId) ?? connected) || busy || prompt.trim() === ''} onClick={() => { void generate() }}><ToolbarIcon name="sparkle" />{tt('canvas.generateAndAdd')}</button>{!(connectedChannelIds?.has(channelId) ?? connected) ? <small>{tt('canvas.needApi')}</small> : null}</div> : null}
-    </div>
-  </section></div>
 }

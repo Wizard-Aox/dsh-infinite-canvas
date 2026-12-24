@@ -12,7 +12,7 @@ import { promises as fs } from 'node:fs'
 import { pickImageMetadata } from './image-metadata.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { GALLERY_FOLDER_NAME_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
+import { GALLERY_FOLDER_NAME_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryFolderResult, type GalleryImageRef, type GalleryImagesAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
 import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
@@ -29,7 +29,7 @@ export interface GalleryAppendResult {
 }
 
 export class GalleryFolderError extends Error {
-  readonly code: 'gallery-folder-name' | 'gallery-folder-duplicate' | 'gallery-folder-missing' | 'gallery-entry-missing'
+  readonly code: 'gallery-folder-name' | 'gallery-folder-duplicate' | 'gallery-folder-missing' | 'gallery-entry-missing' | 'gallery-image-missing'
 
   constructor(code: GalleryFolderError['code'], message: string) {
     super(message)
@@ -199,10 +199,12 @@ async function readIndex(): Promise<IndexFile> {
     return { entries: [], folders: [] }
   }
   const valid = entries.filter(isStoredEntry)
-  const folders = Array.isArray(rawFolders) ? rawFolders.filter(isStoredFolder) : []
+  const rawValidFolders = Array.isArray(rawFolders) ? rawFolders.filter(isStoredFolder) : []
+  const normalized = normalizeGalleryFolders(rawValidFolders)
+  const folders = normalized.folders
   const folderIds = new Set(folders.map(folder => folder.id))
   const unknownFolders = valid.filter(entry => entry.folderId !== undefined && !folderIds.has(entry.folderId))
-  if (valid.length !== entries.length || !Array.isArray(rawFolders) || folders.length !== rawFolders.length || unknownFolders.length > 0) {
+  if (valid.length !== entries.length || !Array.isArray(rawFolders) || folders.length !== rawFolders.length || normalized.changed || unknownFolders.length > 0) {
     // Partial corruption: keep serving the valid rows, but preserve what was
     // on disk before the next write drops the invalid ones.
     await quarantineIndex()
@@ -227,7 +229,37 @@ async function writeIndex(index: IndexFile): Promise<void> {
 function isStoredFolder(value: unknown): value is GalleryFolder {
   if (value === null || typeof value !== 'object') return false
   const folder = value as Record<string, unknown>
-  return typeof folder.id === 'string' && folder.id !== '' && typeof folder.name === 'string' && folder.name.trim() !== ''
+  return typeof folder.id === 'string' && folder.id !== ''
+    && typeof folder.name === 'string' && folder.name.trim() !== ''
+    && (folder.parentId === undefined || (typeof folder.parentId === 'string' && folder.parentId !== ''))
+}
+
+/** Drop dangling parents and break any cycles so nested folders always form a
+ *  forest rooted at the unfiled top level. Mutates the passed array in place. */
+function normalizeGalleryFolders(folders: GalleryFolder[]): { folders: GalleryFolder[]; changed: boolean } {
+  const ids = new Set(folders.map(folder => folder.id))
+  let changed = false
+  for (const folder of folders) {
+    if (folder.parentId !== undefined && (!ids.has(folder.parentId) || folder.parentId === folder.id)) {
+      delete folder.parentId
+      changed = true
+    }
+  }
+  for (const folder of folders) {
+    if (folder.parentId === undefined) continue
+    const seen = new Set<string>([folder.id])
+    let parentId: string | undefined = folder.parentId
+    while (parentId !== undefined) {
+      if (seen.has(parentId)) {
+        delete folder.parentId
+        changed = true
+        break
+      }
+      seen.add(parentId)
+      parentId = folders.find(candidate => candidate.id === parentId)?.parentId
+    }
+  }
+  return { folders, changed }
 }
 
 /** Structural guard for a stored entry. */
@@ -311,12 +343,13 @@ function requireFolder(folders: GalleryFolder[], id: string): GalleryFolder {
   return folder
 }
 
-function folderName(folders: GalleryFolder[], name: string, exceptId?: string): string {
+function folderName(folders: GalleryFolder[], parentId: string | null | undefined, name: string, exceptId?: string): string {
   const trimmed = name.trim()
   if (trimmed === '' || trimmed.length > GALLERY_FOLDER_NAME_LIMIT) {
     throw new GalleryFolderError('gallery-folder-name', 'Invalid gallery folder name')
   }
-  if (folders.some(folder => folder.id !== exceptId && folder.name.toLowerCase() === trimmed.toLowerCase())) {
+  const parentKey = parentId ?? null
+  if (folders.some(folder => folder.id !== exceptId && (folder.parentId ?? null) === parentKey && folder.name.toLowerCase() === trimmed.toLowerCase())) {
     throw new GalleryFolderError('gallery-folder-duplicate', 'A gallery folder with this name already exists')
   }
   return trimmed
@@ -419,23 +452,44 @@ export async function updateGalleryTags(id: string, tags: string[]): Promise<His
 }
 
 /** Keep folder membership and folder definitions in one atomic index write. */
-export async function updateGalleryFolders(request: GalleryFolderAction): Promise<GalleryContents> {
+export async function updateGalleryFolders(request: GalleryFolderAction): Promise<GalleryFolderResult> {
   return mutateGallery(async () => {
     const index = await readIndex()
+    let created: GalleryFolder | undefined
     switch (request.action) {
-      case 'create':
-        index.folders.push({ id: randomUUID(), name: folderName(index.folders, request.name) })
+      case 'create': {
+        const parentId = request.parentId ?? null
+        if (parentId !== null) requireFolder(index.folders, parentId)
+        created = {
+          id: randomUUID(),
+          name: folderName(index.folders, parentId, request.name),
+          ...parentId === null ? {} : { parentId },
+        }
+        index.folders.push(created)
         break
+      }
       case 'rename':
-        requireFolder(index.folders, request.folderId).name = folderName(index.folders, request.name, request.folderId)
-        break
-      case 'remove':
-        requireFolder(index.folders, request.folderId)
-        index.folders = index.folders.filter(folder => folder.id !== request.folderId)
-        for (const entry of index.entries) {
-          if (entry.folderId === request.folderId) placeEntry(entry, null)
+        {
+          const folder = requireFolder(index.folders, request.folderId)
+          folder.name = folderName(index.folders, folder.parentId, request.name, request.folderId)
         }
         break
+      case 'remove': {
+        const target = requireFolder(index.folders, request.folderId)
+        const parentId = target.parentId
+        index.folders = index.folders.filter(folder => folder.id !== request.folderId)
+        // Never lose images or nested folders: promote them to the removed
+        // folder's parent instead of deleting them.
+        for (const folder of index.folders) {
+          if (folder.parentId !== request.folderId) continue
+          if (parentId === undefined) delete folder.parentId
+          else folder.parentId = parentId
+        }
+        for (const entry of index.entries) {
+          if (entry.folderId === request.folderId) placeEntry(entry, parentId ?? null)
+        }
+        break
+      }
       case 'move': {
         if (request.folderId !== null) requireFolder(index.folders, request.folderId)
         const ids = new Set(request.entryIds)
@@ -446,6 +500,61 @@ export async function updateGalleryFolders(request: GalleryFolderAction): Promis
       }
     }
     await writeIndex(index)
+    return { entries: index.entries.map(toWire), folders: index.folders, ...created === undefined ? {} : { folder: created } }
+  })
+}
+
+/** Move or remove individual images inside gallery entries. Moving a subset of
+ *  a multi-image entry splits those images into their own entry so folder
+ *  membership stays exact without copying image bytes. */
+export async function updateGalleryImages(request: GalleryImagesAction): Promise<GalleryContents> {
+  return mutateGallery(async () => {
+    const index = await readIndex()
+    const grouped = new Map<string, Set<number>>()
+    for (const ref of request.images) {
+      if (!Number.isSafeInteger(ref.imageIndex) || ref.imageIndex < 0) throw new GalleryFolderError('gallery-image-missing', 'Invalid gallery image reference')
+      const set = grouped.get(ref.entryId) ?? new Set<number>()
+      set.add(ref.imageIndex)
+      grouped.set(ref.entryId, set)
+    }
+    if (request.action === 'move' && request.folderId !== null) requireFolder(index.folders, request.folderId)
+    const removedFiles: StoredImage[] = []
+    for (const [entryId, positions] of grouped) {
+      const entry = index.entries.find(candidate => candidate.id === entryId)
+      if (entry === undefined) throw new GalleryFolderError('gallery-entry-missing', 'A selected gallery image no longer exists')
+      for (const position of positions) {
+        if (position >= entry.images.length) throw new GalleryFolderError('gallery-image-missing', 'A selected gallery image no longer exists')
+      }
+      if (request.action === 'remove') {
+        removedFiles.push(...[...positions].map(position => entry.images[position]!).filter((image): image is StoredImage => image !== undefined))
+        entry.images = entry.images.filter((_, position) => !positions.has(position))
+        if (positions.has(0)) delete entry.hash
+        if (entry.images.length === 0) index.entries = index.entries.filter(candidate => candidate.id !== entry.id)
+        continue
+      }
+      const folderId = request.folderId
+      if (positions.size === entry.images.length) {
+        placeEntry(entry, folderId)
+        continue
+      }
+      if ((entry.folderId ?? null) === folderId) continue
+      const movedImages = entry.images.filter((_, position) => positions.has(position))
+      entry.images = entry.images.filter((_, position) => !positions.has(position))
+      if (positions.has(0)) delete entry.hash
+      const movedEntry: StoredEntry = {
+        ...entry,
+        id: randomUUID(),
+        images: movedImages,
+        hash: undefined,
+      }
+      delete movedEntry.hash
+      placeEntry(movedEntry, folderId)
+      index.entries.unshift(movedEntry)
+    }
+    await writeIndex(index)
+    for (const image of removedFiles) {
+      try { await fs.rm(path.join(imagesDir(), image.file), { force: true }) } catch { /* best effort */ }
+    }
     return { entries: index.entries.map(toWire), folders: index.folders }
   })
 }

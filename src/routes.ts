@@ -25,11 +25,12 @@ import { PromptConfigError, enhancePrompt, listImageModels, listPromptModels, po
 import { analyzeLayers, MAX_LAYER_IMAGE_BYTES } from './layer-analyzer.ts'
 import { normalizeImageModels } from './image-models.ts'
 import { ImageGenerationRuntime, type ChannelsView } from './generation-runtime.ts'
-import { appendHistory, assignHistoryCategory, clearHistory, createHistoryCategory, deleteHistoryCategory, listHistory, listHistoryCategories, readHistoryImage, removeHistory, removeHistoryMany, renameHistoryCategory, renameHistoryTitle } from './history-store.ts'
+import { appendHistory, assignHistoryCategory, clearHistory, createHistoryCategory, deleteHistoryCategory, listHistory, listHistoryCategories, readHistoryImage, removeHistory, removeHistoryImages, removeHistoryMany, renameHistoryCategory, renameHistoryTitle } from './history-store.ts'
 import type { CanvasPresence } from './canvas-presence.ts'
 import { imageDataRoot } from './image-storage-path.ts'
-import { appendGallery, clearGallery, GalleryFolderError, listGallery, listGalleryContents, readGalleryImage, removeGallery, updateGalleryFolders, updateGalleryTags } from './gallery-store.ts'
-import type { GalleryContents, GalleryFolderAction, GalleryPlacement } from './protocol.ts'
+import { appendGallery, clearGallery, GalleryFolderError, listGallery, listGalleryContents, readGalleryImage, removeGallery, updateGalleryFolders, updateGalleryImages, updateGalleryTags } from './gallery-store.ts'
+import { addTempUploads, listTempUploads, readTempUpload, removeTempUploads } from './temp-uploads-store.ts'
+import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryImagesAction, GalleryPlacement, TempUploadedImage } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
 import { listTemplates, readTemplateImage, refreshTemplates, sampleTemplates } from './templates-store.ts'
@@ -38,7 +39,7 @@ import { testStorage, type StorageSyncConfig } from './storage-sync.ts'
 import { checkForUpdate, CURRENT_VERSION, installUpdate, updateInstallTarget, type UpdateHostContext } from './updater.ts'
 import { IMAGE_PRESETS } from './presets.ts'
 import { clearDiagnostics, listDiagnostics } from './diagnostics-store.ts'
-import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DEFAULT_TEMPLATE_SOURCE_ID, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, isTemplateSourceId, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
+import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DEFAULT_TEMPLATE_SOURCE_ID, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, isTemplateSourceId, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
 
 /** Cap on JSON request bodies (settings ops and generate payloads are small). */
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
@@ -139,6 +140,7 @@ export interface ImageGenRoutesDeps {
     append: (entry: HistoryEntryInput) => Promise<HistoryEntry[]>
     remove: (id: string) => Promise<HistoryEntry[]>
     removeMany: (ids: readonly string[]) => Promise<HistoryEntry[]>
+    removeImages?: (images: readonly GalleryImageRef[]) => Promise<HistoryEntry[]>
     clear: () => Promise<HistoryEntry[]>
     categories?: () => Promise<HistoryCategory[]>
     createCategory?: (name: string, parentId?: string | null) => Promise<{ categories: HistoryCategory[]; category: HistoryCategory }>
@@ -156,7 +158,8 @@ export interface ImageGenRoutesDeps {
     remove: (id: string) => Promise<HistoryEntry[]>
     clear: () => Promise<HistoryEntry[]>
     updateTags?: (id: string, tags: string[]) => Promise<HistoryEntry[]>
-    updateFolders?: (request: GalleryFolderAction) => Promise<GalleryContents>
+    updateFolders?: (request: GalleryFolderAction) => Promise<GalleryFolderResult>
+    updateImages?: (request: GalleryImagesAction) => Promise<GalleryContents>
     readImage: (file: string) => Promise<{ data: Buffer; mime: string } | undefined>
   }
   /** Overrideable canvas backend, primarily for host integration tests. */
@@ -434,10 +437,12 @@ function parseGalleryPlacement(value: unknown): GalleryPlacement | undefined {
 
 function parseGalleryFolderAction(body?: Record<string, unknown>): GalleryFolderAction | undefined {
   if (body === undefined) return undefined
-  const { action, folderId, name, entryIds } = body
+  const { action, folderId, name, entryIds, parentId } = body
   switch (action) {
     case 'create':
-      if (typeof name === 'string') return { action, name }
+      if (typeof name === 'string' && (parentId === undefined || parentId === null || isFolderId(parentId))) {
+        return { action, name, parentId: parentId ?? null }
+      }
       break
     case 'rename':
       if (isFolderId(folderId) && typeof name === 'string') return { action, folderId, name }
@@ -450,6 +455,29 @@ function parseGalleryFolderAction(body?: Record<string, unknown>): GalleryFolder
         return { action, folderId, entryIds }
       }
       break
+  }
+  return undefined
+}
+
+function parseImageRefs(value: unknown): GalleryImageRef[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const refs: GalleryImageRef[] = []
+  for (const item of value) {
+    if (item === null || typeof item !== 'object') return undefined
+    const record = item as Record<string, unknown>
+    if (!isFolderId(record.entryId) || typeof record.imageIndex !== 'number' || !Number.isSafeInteger(record.imageIndex) || record.imageIndex < 0) return undefined
+    refs.push({ entryId: record.entryId, imageIndex: record.imageIndex })
+  }
+  return refs
+}
+
+function parseGalleryImagesAction(body?: Record<string, unknown>): GalleryImagesAction | undefined {
+  if (body === undefined) return undefined
+  const images = parseImageRefs(body.images)
+  if (images === undefined) return undefined
+  if (body.action === 'remove') return { action: 'remove', images }
+  if (body.action === 'move' && (body.folderId === null || isFolderId(body.folderId))) {
+    return { action: 'move', folderId: body.folderId, images }
   }
   return undefined
 }
@@ -608,6 +636,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     append: appendHistory,
     remove: removeHistory,
     removeMany: removeHistoryMany,
+    removeImages: removeHistoryImages,
     clear: clearHistory,
     categories: listHistoryCategories,
     createCategory: createHistoryCategory,
@@ -631,6 +660,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     clear: clearGallery,
     updateTags: updateGalleryTags,
     updateFolders: updateGalleryFolders,
+    updateImages: updateGalleryImages,
     readImage: readGalleryImage,
   }
   const canvas = deps.canvas ?? canvasStore
@@ -936,6 +966,88 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         }
       },
     })),
+    // ------------------------------------------ temporary image uploads
+    {
+      kind: 'exact',
+      path: TEMP_UPLOAD_API.list,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        try {
+          writeJson(res, 200, { ok: true, items: await listTempUploads() })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'temp-upload-failed', message: messageOf(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: TEMP_UPLOAD_API.upload,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req, MAX_HISTORY_BODY_BYTES)
+        const parsed = typeof body?.dataUrl === 'string' ? imageDataUrl(body.dataUrl) : undefined
+        const width = Number(body?.width)
+        const height = Number(body?.height)
+        if (parsed === undefined || !Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'image data and dimensions are required' })
+          return
+        }
+        const name = typeof body?.name === 'string' ? body.name : ''
+        try {
+          const items: TempUploadedImage[] = await addTempUploads([{ data: parsed.data, mime: parsed.mediaType, name, width, height }])
+          writeJson(res, 200, { ok: true, items })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'temp-upload-failed', message: messageOf(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: TEMP_UPLOAD_API.remove,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const ids = Array.isArray(body?.ids)
+          ? [...new Set(body.ids.filter((value): value is string => typeof value === 'string' && value !== ''))]
+          : []
+        if (ids.length === 0) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'image ids are required' })
+          return
+        }
+        try {
+          writeJson(res, 200, { ok: true, items: await removeTempUploads(ids) })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'temp-upload-failed', message: messageOf(error) })
+        }
+      },
+    },
+    {
+      kind: 'prefix',
+      path: TEMP_UPLOAD_API.image,
+      handler: async (req, res) => {
+        if (!authorize(req, res)) return
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { error: `method not allowed: ${req.method}` })
+          return
+        }
+        const file = imageFileFrom(req.url, TEMP_UPLOAD_API.image)
+        if (file === undefined) {
+          writeJson(res, 404, { error: 'not found' })
+          return
+        }
+        const found = await readTempUpload(file)
+        if (found === undefined) {
+          writeJson(res, 404, { error: 'not found' })
+          return
+        }
+        res.writeHead(200, {
+          'content-type': found.mime,
+          'content-length': found.data.length,
+          'cache-control': 'private, max-age=3600',
+        })
+        res.end(found.data)
+      },
+    },
     // -------------------------------------------------- settings describe
     {
       kind: 'exact',
@@ -1370,6 +1482,25 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
       },
     },
     // ---------------------------------------------------- history clear
+    // ----------------------------------------- history image management
+    {
+      kind: 'exact',
+      path: HISTORY_API.images,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const images = body?.action === 'remove' ? parseImageRefs(body?.images) : undefined
+        if (images === undefined || history.removeImages === undefined) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'malformed history image action' })
+          return
+        }
+        try {
+          writeJson(res, 200, { ok: true, entries: await history.removeImages(images) })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'history-failed', message: messageOf(error) })
+        }
+      },
+    },
     {
       kind: 'exact',
       path: HISTORY_API.clear,
@@ -1511,6 +1642,24 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
       },
     },
     // ---------------------------------------------------- gallery clear
+    // ------------------------------------------ gallery image management
+    {
+      kind: 'exact',
+      path: GALLERY_API.images,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const action = parseGalleryImagesAction(await readJsonBody(req))
+        if (action === undefined || gallery.updateImages === undefined) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'malformed gallery image action' })
+          return
+        }
+        try {
+          writeJson(res, 200, { ok: true, ...await gallery.updateImages(action) })
+        } catch (error) {
+          writeJson(res, 200, galleryFolderFailure(error))
+        }
+      },
+    },
     {
       kind: 'exact',
       path: GALLERY_API.clear,

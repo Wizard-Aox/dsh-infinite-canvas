@@ -1,0 +1,837 @@
+/**
+ * 图片管理 (image manager), opened from the canvas dock.
+ *
+ * Tabs:
+ *  - 素材库: nested folders + individual images, multi-select or per-card move/delete.
+ *  - 上传图片: local uploads land in a host-persisted temporary area; images can
+ *    then be moved into any 素材库 folder (or deleted).
+ *  - 历史生成: generated images; individual images can be added to the canvas,
+ *    moved into 素材库 folders, or deleted.
+ *
+ * The modal keeps the original picker visual language while adding folder
+ * management and per-image operations.
+ */
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Check, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
+  Pencil, Trash2, Upload, X,
+} from 'lucide-react'
+import type { ImageGenApi } from './api.ts'
+import { errorMessage, tt } from './helpers.ts'
+import type { CanvasAssetRef, GalleryContents, GalleryFolder, GalleryImageRef, HistoryEntry, HistoryEntryInput, TempUploadedImage } from '../protocol.ts'
+import css from './canvas-workspace.module.css'
+
+type ManagerTab = 'gallery' | 'upload' | 'history'
+type ManagerSource = 'gallery' | 'history' | 'temp'
+type DeleteConfirm =
+  | { kind: 'images'; items: ManagerImage[] }
+  | { kind: 'folder'; folder: GalleryFolder }
+
+interface ManagerImage {
+  key: string
+  source: ManagerSource
+  url: string
+  mime: string
+  prompt: string
+  model: string
+  meta: string
+  entry?: HistoryEntry
+  imageIndex?: number
+  temp?: TempUploadedImage
+}
+
+interface MoveDialogState {
+  source: ManagerSource
+  items: ManagerImage[]
+}
+
+function randomId(prefix: string): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  return `${prefix}-${uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`
+}
+
+function readImageSize(src: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    image.onload = () => resolve({ width: image.naturalWidth || 1, height: image.naturalHeight || 1 })
+    image.onerror = () => reject(new Error('image size unavailable'))
+    image.src = src
+  })
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('failed to read local file'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function dataUrlParts(dataUrl: string): { mime: string; b64: string } {
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.*)$/su.exec(dataUrl.trim())
+  if (match === null || match[1] === undefined || match[2] === undefined) throw new Error('unsupported image data')
+  return { mime: match[1], b64: match[2] }
+}
+
+async function fetchImageData(url: string, fallbackMime: string): Promise<{ mime: string; b64: string }> {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const blob = await response.blob()
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('image read failed'))
+    reader.readAsDataURL(blob)
+  })
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.*)$/su.exec(dataUrl)
+  if (match === null || match[1] === undefined || match[2] === undefined) return { mime: fallbackMime, b64: dataUrl.slice(dataUrl.indexOf(',') + 1) }
+  return { mime: match[1], b64: match[2] }
+}
+
+/** Inline folder-name input: auto-focused and text-selected when a folder is
+ *  created or renamed. Enter/blur commits, Escape cancels. */
+function FolderNameEditor(props: { initial: string; onCommit: (name: string) => void; onCancel: () => void }): React.JSX.Element {
+  const [value, setValue] = useState(props.initial)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const finished = useRef(false)
+  useEffect(() => {
+    const input = inputRef.current
+    if (input === null) return
+    input.focus()
+    input.select()
+  }, [])
+  const finish = (save: boolean): void => {
+    if (finished.current) return
+    finished.current = true
+    if (save) props.onCommit(value)
+    else props.onCancel()
+  }
+  return <input
+    ref={inputRef}
+    className={css.folderNameInput}
+    value={value}
+    maxLength={80}
+    aria-label={tt('canvas.imageManager.folderName')}
+    onChange={event => setValue(event.target.value)}
+    onClick={event => { event.stopPropagation() }}
+    onPointerDown={event => { event.stopPropagation() }}
+    onBlur={() => { finish(true) }}
+    onKeyDown={event => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        event.stopPropagation()
+        finish(true)
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        finish(false)
+      }
+    }}
+  />
+}
+
+export interface ImageManagerProps {
+  api: ImageGenApi
+  initialTab?: ManagerTab
+  onClose: () => void
+  onAssets: (assets: CanvasAssetRef[]) => void
+}
+
+export function ImageManager(props: ImageManagerProps): React.JSX.Element {
+  const { api } = props
+  const [tab, setTab] = useState<ManagerTab>(props.initialTab ?? 'gallery')
+  const [galleryContents, setGalleryContents] = useState<GalleryContents>({ entries: [], folders: [] })
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([])
+  const [tempItems, setTempItems] = useState<TempUploadedImage[]>([])
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [dimensions, setDimensions] = useState<Record<string, { width: number; height: number }>>({})
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null)
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set())
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
+  const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null)
+  const [confirmDialog, setConfirmDialog] = useState<DeleteConfirm | null>(null)
+
+  const folders = galleryContents.folders
+  const entries = galleryContents.entries
+
+  useEffect(() => {
+    let disposed = false
+    setLoading(true)
+    void Promise.all([api.galleryContents(), api.historyList(), api.tempUploadList()]).then(([gallery, history, temp]) => {
+      if (disposed) return
+      setGalleryContents(gallery)
+      setHistoryEntries(history)
+      setTempItems(temp)
+    }).catch(caught => {
+      if (!disposed) setError(errorMessage(caught))
+    }).finally(() => {
+      if (!disposed) setLoading(false)
+    })
+    return () => { disposed = true }
+  }, [api])
+
+  useEffect(() => {
+    if (confirmDialog === null && moveDialog === null) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.stopImmediatePropagation()
+      if (busy) return
+      if (confirmDialog !== null) setConfirmDialog(null)
+      else if (moveDialog !== null) setMoveDialog(null)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => { window.removeEventListener('keydown', onKeyDown, true) }
+  }, [confirmDialog, moveDialog, busy])
+
+  const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder] as const)), [folders])
+  const foldersByParent = useMemo(() => {
+    const map = new Map<string | null, GalleryFolder[]>()
+    for (const folder of folders) {
+      const key = folder.parentId ?? null
+      const list = map.get(key) ?? []
+      list.push(folder)
+      map.set(key, list)
+    }
+    return map
+  }, [folders])
+  const childrenOf = (parentId: string | null): GalleryFolder[] => foldersByParent.get(parentId) ?? []
+
+  const folderOptions = useMemo(() => {
+    const out: Array<{ folder: GalleryFolder; depth: number }> = []
+    const walk = (parentId: string | null, depth: number): void => {
+      for (const folder of folders) {
+        if ((folder.parentId ?? null) !== parentId) continue
+        out.push({ folder, depth })
+        walk(folder.id, depth + 1)
+      }
+    }
+    walk(null, 0)
+    return out
+  }, [folders])
+
+  const currentPath = useMemo(() => {
+    const path: GalleryFolder[] = []
+    const seen = new Set<string>()
+    let id: string | null = currentFolderId
+    while (id !== null && !seen.has(id)) {
+      seen.add(id)
+      const folder = folderById.get(id)
+      if (folder === undefined) break
+      path.unshift(folder)
+      id = folder.parentId ?? null
+    }
+    return path
+  }, [currentFolderId, folderById])
+
+  const galleryItems = useMemo<ManagerImage[]>(() => {
+    const list: ManagerImage[] = []
+    for (const entry of entries) {
+      if ((entry.folderId ?? null) !== currentFolderId) continue
+      entry.images.forEach((image, index) => {
+        const meta = [entry.model, `${index + 1}/${entry.images.length}`].filter(part => part !== '').join(' · ')
+        list.push({
+          key: `g:${entry.id}:${index}`,
+          source: 'gallery',
+          url: image.url,
+          mime: image.mime,
+          prompt: entry.prompt || tt('canvas.untitledWork'),
+          model: entry.model,
+          meta,
+          entry,
+          imageIndex: index,
+        })
+      })
+    }
+    return list
+  }, [entries, currentFolderId])
+
+  const historyItems = useMemo<ManagerImage[]>(() => {
+    const list: ManagerImage[] = []
+    for (const entry of historyEntries) {
+      entry.images.forEach((image, index) => {
+        const meta = [entry.model, `${index + 1}/${entry.images.length}`].filter(part => part !== '').join(' · ')
+        list.push({
+          key: `h:${entry.id}:${index}`,
+          source: 'history',
+          url: image.url,
+          mime: image.mime,
+          prompt: entry.title || entry.prompt || tt('canvas.untitledWork'),
+          model: entry.model,
+          meta,
+          entry,
+          imageIndex: index,
+        })
+      })
+    }
+    return list
+  }, [historyEntries])
+
+  const temporaryItems = useMemo<ManagerImage[]>(() => tempItems.map(temp => ({
+    key: `t:${temp.id}`,
+    source: 'temp',
+    url: temp.url,
+    mime: temp.mime,
+    prompt: temp.name || tt('canvas.imageManager.uploadedImage'),
+    model: '',
+    meta: `${temp.width}×${temp.height}`,
+    temp,
+  })), [tempItems])
+
+  const visibleItems = tab === 'gallery' ? galleryItems : tab === 'history' ? historyItems : temporaryItems
+  const selectedItems = useMemo(() => visibleItems.filter(item => selected.has(item.key)), [visibleItems, selected])
+
+  const resetTransient = (): void => {
+    setSelected(new Set())
+    setError(null)
+  }
+
+  const switchTab = (next: ManagerTab): void => {
+    if (busy || next === tab) return
+    setTab(next)
+    resetTransient()
+  }
+
+  const toggleSelected = (key: string): void => {
+    setSelected(previous => {
+      const next = new Set(previous)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const selectAllVisible = (): void => {
+    setSelected(previous => {
+      if (previous.size === visibleItems.length) return new Set()
+      return new Set(visibleItems.map(item => item.key))
+    })
+  }
+
+  const openFolder = (id: string | null): void => {
+    if (renamingFolderId !== null) return
+    setCurrentFolderId(id)
+    setSelected(new Set())
+  }
+
+  const toggleFolderExpanded = (id: string): void => {
+    setCollapsedFolders(previous => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const createFolder = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      const siblings = childrenOf(currentFolderId)
+      const base = tt('canvas.imageManager.newFolder')
+      let name = base
+      let suffix = 2
+      while (siblings.some(folder => folder.name.toLowerCase() === name.toLowerCase())) {
+        name = `${base} ${suffix}`
+        suffix += 1
+      }
+      const result = await api.galleryUpdateFolders({ action: 'create', name, parentId: currentFolderId })
+      setGalleryContents({ entries: result.entries, folders: result.folders })
+      const created = result.folder ?? result.folders.find(folder => !folders.some(existing => existing.id === folder.id))
+      if (created !== undefined) {
+        setCollapsedFolders(previous => {
+          const next = new Set(previous)
+          let ancestor: string | undefined = currentFolderId ?? undefined
+          while (ancestor !== undefined) {
+            next.delete(ancestor)
+            ancestor = folders.find(folder => folder.id === ancestor)?.parentId
+          }
+          next.delete(created.id)
+          return next
+        })
+        setRenamingFolderId(created.id)
+      }
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const commitFolderRename = async (folderId: string, name: string): Promise<void> => {
+    setRenamingFolderId(null)
+    const trimmed = name.trim()
+    const original = folderById.get(folderId)?.name ?? ''
+    if (trimmed === '' || trimmed === original) return
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await api.galleryUpdateFolders({ action: 'rename', folderId, name: trimmed })
+      setGalleryContents({ entries: result.entries, folders: result.folders })
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const askDeleteImages = (items: ManagerImage[]): void => {
+    if (items.length === 0 || busy) return
+    setConfirmDialog({ kind: 'images', items })
+  }
+
+  const askDeleteFolder = (folder: GalleryFolder): void => {
+    if (busy) return
+    setConfirmDialog({ kind: 'folder', folder })
+  }
+
+  const runDelete = async (): Promise<void> => {
+    const pending = confirmDialog
+    if (pending === null) return
+    setConfirmDialog(null)
+    setBusy(true)
+    setError(null)
+    try {
+      if (pending.kind === 'folder') {
+        const parentId = pending.folder.parentId ?? null
+        const result = await api.galleryUpdateFolders({ action: 'remove', folderId: pending.folder.id })
+        setGalleryContents({ entries: result.entries, folders: result.folders })
+        if (currentFolderId === pending.folder.id) setCurrentFolderId(parentId)
+        if (renamingFolderId === pending.folder.id) setRenamingFolderId(null)
+      } else if (pending.items[0]?.source === 'gallery') {
+        const refs: GalleryImageRef[] = pending.items.flatMap(item => item.entry === undefined || item.imageIndex === undefined ? [] : [{ entryId: item.entry.id, imageIndex: item.imageIndex }])
+        if (refs.length > 0) setGalleryContents(await api.galleryRemoveImages(refs))
+      } else if (pending.items[0]?.source === 'history') {
+        const refs: GalleryImageRef[] = pending.items.flatMap(item => item.entry === undefined || item.imageIndex === undefined ? [] : [{ entryId: item.entry.id, imageIndex: item.imageIndex }])
+        if (refs.length > 0) setHistoryEntries(await api.historyRemoveImages(refs))
+      } else if (pending.items[0]?.source === 'temp') {
+        const ids = pending.items.flatMap(item => item.temp === undefined ? [] : [item.temp.id])
+        if (ids.length > 0) setTempItems(await api.tempUploadRemove(ids))
+      }
+      setSelected(new Set())
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openMoveDialog = (items: ManagerImage[]): void => {
+    if (items.length === 0 || busy) return
+    setError(null)
+    setMoveDialog({ source: items[0]!.source, items })
+  }
+
+  const moveImagesToFolder = async (targetFolderId: string | null): Promise<void> => {
+    const dialog = moveDialog
+    if (dialog === null || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      if (dialog.source === 'gallery') {
+        const refs: GalleryImageRef[] = dialog.items.flatMap(item => item.entry === undefined || item.imageIndex === undefined ? [] : [{ entryId: item.entry.id, imageIndex: item.imageIndex }])
+        if (refs.length > 0) setGalleryContents(await api.galleryMoveImages(refs, targetFolderId))
+      } else if (dialog.source === 'temp') {
+        const movedIds: string[] = []
+        for (const item of dialog.items) {
+          const temp = item.temp
+          if (temp === undefined) continue
+          const loaded = await fetchImageData(item.url, item.mime)
+          const input: HistoryEntryInput = {
+            id: randomId('upload'),
+            createdAt: temp.createdAt,
+            mode: 'text',
+            model: '',
+            prompt: temp.name || tt('canvas.imageManager.uploadedImage'),
+            size: 'auto',
+            quality: 'auto',
+            detail: '',
+            n: 1,
+            images: [{ b64: loaded.b64, mime: loaded.mime }],
+          }
+          await api.galleryAppend(input, { folderId: targetFolderId, tags: [] })
+          movedIds.push(temp.id)
+        }
+        if (movedIds.length > 0) setTempItems(await api.tempUploadRemove(movedIds))
+        setGalleryContents(await api.galleryContents())
+      } else {
+        const movedRefs: GalleryImageRef[] = []
+        for (const item of dialog.items) {
+          const entry = item.entry
+          if (entry === undefined || item.imageIndex === undefined) continue
+          const loaded = await fetchImageData(item.url, item.mime)
+          const input: HistoryEntryInput = {
+            id: randomId('history-move'),
+            createdAt: entry.createdAt,
+            mode: entry.mode,
+            model: entry.model,
+            prompt: entry.prompt,
+            size: entry.size,
+            quality: entry.quality,
+            detail: entry.detail,
+            n: 1,
+            images: [{ b64: loaded.b64, mime: loaded.mime }],
+            ...entry.channelId === undefined ? {} : { channelId: entry.channelId },
+            ...entry.channel === undefined ? {} : { channel: entry.channel },
+          }
+          await api.galleryAppend(input, { folderId: targetFolderId, tags: [] })
+          movedRefs.push({ entryId: entry.id, imageIndex: item.imageIndex })
+        }
+        if (movedRefs.length > 0) setHistoryEntries(await api.historyRemoveImages(movedRefs))
+        setGalleryContents(await api.galleryContents())
+      }
+      setSelected(new Set())
+      setMoveDialog(null)
+    } catch (caught) {
+      setError(errorMessage(caught))
+      // A partial move may have appended some images before failing; resync
+      // from the host so the UI never hides files that still exist.
+      try {
+        const [gallery, history, temp] = await Promise.all([api.galleryContents(), api.historyList(), api.tempUploadList()])
+        setGalleryContents(gallery)
+        setHistoryEntries(history)
+        setTempItems(temp)
+      } catch { /* keep the current view */ }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const addSelectedToCanvas = async (): Promise<void> => {
+    if (busy || selectedItems.length === 0) return
+    const items = selectedItems.filter(item => item.source !== 'temp' && item.entry !== undefined && item.imageIndex !== undefined)
+    if (items.length === 0) return
+    setBusy(true)
+    setError(null)
+    try {
+      const assets: CanvasAssetRef[] = []
+      for (const item of items) {
+        const size = dimensions[item.key] ?? await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
+        assets.push(await api.canvasImport(item.source === 'history' ? 'history' : 'gallery', item.entry!.id, item.imageIndex!, size.width, size.height))
+      }
+      if (assets.length > 0) props.onAssets(assets)
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const uploadFiles = (files: File[]): void => {
+    const images = files.filter(file => file.type.startsWith('image/'))
+    if (images.length === 0 || busy) return
+    setBusy(true)
+    setError(null)
+    void (async () => {
+      try {
+        let latest = tempItems
+        for (const file of images) {
+          const dataUrl = await fileToDataUrl(file)
+          const size = await readImageSize(dataUrl)
+          latest = await api.tempUpload(dataUrl, file.name, size.width, size.height)
+        }
+        setTempItems(latest)
+        setSelected(new Set())
+      } catch (caught) {
+        setError(tt('canvas.imageManager.uploadFailed', { message: errorMessage(caught) }))
+        setTempItems(await api.tempUploadList().catch(() => tempItems))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const renderFolderBranch = (parentId: string | null, depth: number): ReactNode => childrenOf(parentId).map(folder => {
+    const children = childrenOf(folder.id)
+    const expanded = !collapsedFolders.has(folder.id)
+    const renaming = renamingFolderId === folder.id
+    const isCurrent = currentFolderId === folder.id
+    return <div key={folder.id} className={css.folderBranch}>
+      <div className={css.folderRow} data-current={isCurrent ? '' : undefined} style={{ paddingLeft: 6 + depth * 14 }}>
+        {children.length > 0
+          ? <button
+              type="button"
+              className={css.folderChevron}
+              aria-label={expanded ? tt('canvas.imageManager.collapseFolder') : tt('canvas.imageManager.expandFolder')}
+              onClick={() => { toggleFolderExpanded(folder.id) }}
+            >{expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</button>
+          : <span className={css.folderChevronSpacer} aria-hidden="true" />}
+        <button
+          type="button"
+          className={css.folderRowMain}
+          title={folder.name}
+          onClick={() => { if (!renaming) openFolder(folder.id) }}
+        >
+          {renaming
+            ? <FolderNameEditor
+                initial={folder.name}
+                onCommit={name => { void commitFolderRename(folder.id, name) }}
+                onCancel={() => { setRenamingFolderId(null) }}
+              />
+            : <>
+                {isCurrent ? <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" /> : <Folder size={14} strokeWidth={1.7} aria-hidden="true" />}
+                <span className={css.folderRowName}>{folder.name}</span>
+              </>}
+        </button>
+        {!renaming ? <span className={css.folderRowActions}>
+          <button
+            type="button"
+            title={tt('canvas.imageManager.renameFolder')}
+            aria-label={tt('canvas.imageManager.renameFolder')}
+            disabled={busy}
+            onClick={event => { event.stopPropagation(); setRenamingFolderId(folder.id) }}
+          ><Pencil size={12} /></button>
+          <button
+            type="button"
+            title={tt('canvas.imageManager.deleteFolder')}
+            aria-label={tt('canvas.imageManager.deleteFolder')}
+            disabled={busy}
+            onClick={event => { event.stopPropagation(); askDeleteFolder(folder) }}
+          ><Trash2 size={12} /></button>
+        </span> : null}
+      </div>
+      {expanded && children.length > 0 ? renderFolderBranch(folder.id, depth + 1) : null}
+    </div>
+  })
+
+  const card = (item: ManagerImage): React.JSX.Element => {
+    const isSelected = selected.has(item.key)
+    return <div
+      key={item.key}
+      className={css.pickerCard}
+      role="option"
+      aria-selected={isSelected}
+      tabIndex={0}
+      data-selected={isSelected ? '' : undefined}
+      onClick={() => { toggleSelected(item.key) }}
+      onKeyDown={event => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          toggleSelected(item.key)
+        }
+      }}
+    >
+      <span className={css.pickerCardMark} aria-hidden="true">{isSelected ? <Check size={12} strokeWidth={3} /> : null}</span>
+      <div className={css.pickerCardQuick}>
+        <button
+          type="button"
+          title={tt('canvas.imageManager.moveTo')}
+          aria-label={tt('canvas.imageManager.moveTo')}
+          disabled={busy}
+          onClick={event => { event.stopPropagation(); openMoveDialog([item]) }}
+        ><FolderOpen size={12} strokeWidth={1.9} /></button>
+        <button
+          type="button"
+          className={css.pickerCardDanger}
+          title={tt('canvas.imageManager.delete')}
+          aria-label={tt('canvas.imageManager.delete')}
+          disabled={busy}
+          onClick={event => { event.stopPropagation(); askDeleteImages([item]) }}
+        ><Trash2 size={12} strokeWidth={1.9} /></button>
+      </div>
+      <img
+        draggable={false}
+        src={item.url}
+        alt={item.prompt}
+        onLoad={event => {
+          const image = event.currentTarget
+          const size = { width: image.naturalWidth || 1, height: image.naturalHeight || 1 }
+          setDimensions(previous => previous[item.key] === undefined ? { ...previous, [item.key]: size } : previous)
+        }}
+      />
+      <span className={css.pickerCardPrompt} title={item.prompt}>{item.prompt}</span>
+      {item.meta !== '' ? <small>{item.meta}</small> : null}
+    </div>
+  }
+
+  const confirmMessage = confirmDialog === null
+    ? ''
+    : confirmDialog.kind === 'folder'
+      ? tt('canvas.imageManager.confirmDeleteFolder', { name: confirmDialog.folder.name })
+      : tt('canvas.imageManager.confirmDeleteImages', { count: confirmDialog.items.length })
+
+  const selectedCount = selectedItems.length
+  const moveTitle = moveDialog === null ? '' : tt('canvas.imageManager.moveTitle', { count: moveDialog.items.length })
+
+  return <div className={css.modalBackdrop} role="dialog" aria-modal="true" aria-label={tt('canvas.imageManager.title')} data-canvas-no-zoom="">
+    <section className={`${css.picker} ${css.imageManagerPicker}`}>
+      <header className={css.pickerHeader}>
+        <strong>{tt('canvas.imageManager.title')}</strong>
+        <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} onClick={props.onClose}>×</button>
+      </header>
+      <nav className={css.pickerTabs} role="tablist">
+        {(['gallery', 'upload', 'history'] as const).map(item => <button
+          key={item}
+          type="button"
+          role="tab"
+          aria-selected={tab === item}
+          data-active={tab === item ? '' : undefined}
+          onClick={() => { switchTab(item) }}
+        >{item === 'gallery' ? tt('canvas.imageManager.tabGallery') : item === 'upload' ? tt('canvas.imageManager.tabUpload') : tt('canvas.imageManager.tabHistory')}</button>)}
+      </nav>
+      {error !== null ? <div className={css.managerError} role="alert">
+        <span>{error}</span>
+        <button type="button" aria-label={tt('canvas.imageManager.dismiss')} onClick={() => { setError(null) }}><X size={12} /></button>
+      </div> : null}
+      <div className={css.pickerBody}>
+        {loading
+          ? <div className={css.managerEmpty}>{tt('canvas.imageManager.loading')}</div>
+          : tab === 'gallery'
+            ? <div className={css.managerLayout}>
+                <aside className={css.folderTree} aria-label={tt('canvas.imageManager.folderTree')}>
+                  <button
+                    type="button"
+                    className={css.folderRoot}
+                    data-active={currentFolderId === null ? '' : undefined}
+                    onClick={() => { openFolder(null) }}
+                  >
+                    <ImageIcon size={14} strokeWidth={1.7} aria-hidden="true" />
+                    <span>{tt('canvas.imageManager.rootFolder')}</span>
+                    <small>{entries.filter(entry => (entry.folderId ?? null) === null).reduce((total, entry) => total + entry.images.length, 0)}</small>
+                  </button>
+                  <div className={css.folderTreeList} role="tree" aria-label={tt('canvas.imageManager.folderTree')}>
+                    {renderFolderBranch(null, 0)}
+                  </div>
+                </aside>
+                <div className={css.managerMain}>
+                  <div className={css.managerToolbar}>
+                    <nav className={css.managerBreadcrumb} aria-label={tt('canvas.imageManager.breadcrumb')}>
+                      <button type="button" onClick={() => { openFolder(null) }}>{tt('canvas.imageManager.rootFolder')}</button>
+                      {currentPath.map(folder => <span key={folder.id} className={css.breadcrumbSegment}>
+                        <ChevronRight size={12} aria-hidden="true" />
+                        <button type="button" onClick={() => { openFolder(folder.id) }}>{folder.name}</button>
+                      </span>)}
+                    </nav>
+                    <button type="button" className={css.managerNewFolder} disabled={busy} onClick={() => { void createFolder() }}>
+                      <FolderPlus size={14} strokeWidth={1.8} aria-hidden="true" />
+                      {tt('canvas.imageManager.newFolder')}
+                    </button>
+                  </div>
+                  <div className={css.managerImagesScroll}>
+                    {galleryItems.length === 0
+                      ? <div className={css.managerEmpty}>{tt('canvas.imageManager.emptyFolder')}</div>
+                      : <div className={css.pickerGrid} role="listbox" aria-multiselectable="true">{galleryItems.map(card)}</div>}
+                  </div>
+                </div>
+              </div>
+            : tab === 'upload'
+              ? <div className={css.managerTabScroll}>
+                  <label
+                    className={css.uploadBox}
+                    onDragOver={event => { event.preventDefault() }}
+                    onDrop={event => {
+                      event.preventDefault()
+                      const files = [...(event.dataTransfer.files ?? [])]
+                      uploadFiles(files)
+                    }}
+                  >
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      hidden
+                      disabled={busy}
+                      onChange={event => {
+                        const files = [...(event.target.files ?? [])]
+                        event.target.value = ''
+                        uploadFiles(files)
+                      }}
+                    />
+                    <span className={css.uploadIcon}><Upload size={22} strokeWidth={1.5} /></span>
+                    <strong>{tt('canvas.imageManager.uploadHint')}</strong>
+                    <small>{tt('canvas.imageManager.uploadSub')}</small>
+                  </label>
+                  <div className={css.managerSectionHead}>
+                    <span>{tt('canvas.imageManager.tempArea')}</span>
+                    <small>{tt('canvas.imageManager.tempHint')}</small>
+                  </div>
+                  {temporaryItems.length === 0
+                    ? <div className={css.managerEmpty}>{tt('canvas.imageManager.emptyTemp')}</div>
+                    : <div className={css.pickerGrid} role="listbox" aria-multiselectable="true">{temporaryItems.map(card)}</div>}
+                </div>
+              : <div className={css.managerTabScroll}>
+                  {historyItems.length === 0
+                    ? <div className={css.managerEmpty}>{tt('canvas.imageManager.emptyHistory')}</div>
+                    : <div className={css.pickerGrid} role="listbox" aria-multiselectable="true">{historyItems.map(card)}</div>}
+                </div>}
+      </div>
+      <footer className={css.managerFooter}>
+        <button type="button" className={css.managerSelectAll} disabled={busy || visibleItems.length === 0} onClick={selectAllVisible}>
+          {selectedCount === visibleItems.length && visibleItems.length > 0 ? tt('canvas.imageManager.clearSelection') : tt('canvas.imageManager.selectAll')}
+        </button>
+        <span className={css.managerFooterStatus}>
+          {busy ? tt('canvas.imageManager.busy') : tt('canvas.imageManager.selected', { count: selectedCount })}
+        </span>
+        <div className={css.managerFooterActions}>
+          {tab !== 'upload' ? <button
+            type="button"
+            className={css.managerButtonPrimary}
+            disabled={busy || selectedCount === 0}
+            onClick={() => { void addSelectedToCanvas() }}
+          >{tt('canvas.addToCanvas')}</button> : null}
+          <button
+            type="button"
+            className={css.managerButton}
+            disabled={busy || selectedCount === 0}
+            onClick={() => { openMoveDialog(selectedItems) }}
+          >{tab === 'gallery' ? tt('canvas.imageManager.moveTo') : tt('canvas.imageManager.moveToLibrary')}</button>
+          <button
+            type="button"
+            className={`${css.managerButton} ${css.managerButtonDanger}`}
+            disabled={busy || selectedCount === 0}
+            onClick={() => { askDeleteImages(selectedItems) }}
+          >{tt('canvas.imageManager.delete')}{selectedCount > 0 ? ` (${selectedCount})` : ''}</button>
+        </div>
+      </footer>
+
+      {moveDialog !== null ? <div className={css.managerDialogOverlay} onPointerDown={() => { if (!busy) setMoveDialog(null) }}>
+        <div className={css.managerDialog} role="dialog" aria-modal="true" aria-label={moveTitle} onPointerDown={event => { event.stopPropagation() }}>
+          <header className={css.managerDialogHeader}>
+            <strong>{moveTitle}</strong>
+            <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} disabled={busy} onClick={() => { setMoveDialog(null) }}><X size={14} /></button>
+          </header>
+          <div className={css.moveDestinations}>
+            <button type="button" className={css.moveDestination} disabled={busy} onClick={() => { void moveImagesToFolder(null) }}>
+              <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />
+              <span>{tt('canvas.imageManager.moveRoot')}</span>
+            </button>
+            {folderOptions.map(({ folder, depth }) => <button
+              key={folder.id}
+              type="button"
+              className={css.moveDestination}
+              style={{ paddingLeft: 14 + depth * 16 }}
+              disabled={busy}
+              onClick={() => { void moveImagesToFolder(folder.id) }}
+            >
+              <Folder size={14} strokeWidth={1.7} aria-hidden="true" />
+              <span>{folder.name}</span>
+            </button>)}
+            {folderOptions.length === 0 ? <p className={css.managerDialogHint}>{tt('canvas.imageManager.moveEmpty')}</p> : null}
+          </div>
+          <footer className={css.managerDialogFooter}>
+            <button type="button" className={css.managerButton} disabled={busy} onClick={() => { setMoveDialog(null) }}>{tt('canvas.imageManager.cancel')}</button>
+          </footer>
+        </div>
+      </div> : null}
+
+      {confirmDialog !== null ? <div className={css.managerDialogOverlay} onPointerDown={() => { if (!busy) setConfirmDialog(null) }}>
+        <div className={`${css.managerDialog} ${css.managerConfirmDialog}`} role="alertdialog" aria-modal="true" aria-label={tt('canvas.imageManager.confirmDeleteTitle')} onPointerDown={event => { event.stopPropagation() }}>
+          <header className={css.managerDialogHeader}>
+            <strong>{tt('canvas.imageManager.confirmDeleteTitle')}</strong>
+            <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} disabled={busy} onClick={() => { setConfirmDialog(null) }}><X size={14} /></button>
+          </header>
+          <p className={css.managerConfirmText}>{confirmMessage}</p>
+          <footer className={css.managerDialogFooter}>
+            <button type="button" className={css.managerButton} disabled={busy} onClick={() => { setConfirmDialog(null) }}>{tt('canvas.imageManager.cancel')}</button>
+            <button type="button" className={`${css.managerButton} ${css.managerButtonDanger}`} disabled={busy} onClick={() => { void runDelete() }}>{tt('canvas.imageManager.delete')}</button>
+          </footer>
+        </div>
+      </div> : null}
+    </section>
+  </div>
+}

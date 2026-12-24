@@ -13,7 +13,7 @@ import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, MAX_EDIT_REFERENC
 import { randomUUID } from 'node:crypto'
 import { pickImageMetadata } from './image-metadata.ts'
 import path from 'node:path'
-import { HISTORY_CATEGORY_MAX_DEPTH, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
+import { HISTORY_CATEGORY_MAX_DEPTH, type GalleryImageRef, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
 import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
@@ -538,6 +538,49 @@ export async function removeHistoryMany(ids: readonly string[]): Promise<History
     const kept = previous.filter(entry => !targetIds.has(entry.id))
     await writeIndex(root, kept)
     for (const target of targets) await removeEntryFiles(root, target)
+    return kept.map(toWire)
+  })
+}
+
+/** Remove individual images from history entries. Entries that lose their last
+ *  image are removed together with their reference files; a multi-image entry
+ *  keeps its metadata and remaining images. */
+export async function removeHistoryImages(refs: readonly GalleryImageRef[]): Promise<HistoryEntry[]> {
+  const root = imageDataRoot()
+  const grouped = new Map<string, Set<number>>()
+  for (const ref of refs) {
+    if (typeof ref.entryId !== 'string' || ref.entryId === '' || !Number.isSafeInteger(ref.imageIndex) || ref.imageIndex < 0) continue
+    const set = grouped.get(ref.entryId) ?? new Set<number>()
+    set.add(ref.imageIndex)
+    grouped.set(ref.entryId, set)
+  }
+  if (grouped.size === 0) return listHistory()
+  return mutateHistory(async () => {
+    const entries = await readIndex(root)
+    const kept: StoredEntry[] = []
+    const removedEntries: StoredEntry[] = []
+    const removedFiles: string[] = []
+    for (const entry of entries) {
+      const positions = grouped.get(entry.id)
+      if (positions === undefined) {
+        kept.push(entry)
+        continue
+      }
+      const remaining = entry.images.filter((_, position) => !positions.has(position))
+      const removed = entry.images.filter((_, position) => positions.has(position))
+      if (remaining.length === 0) {
+        removedEntries.push(entry)
+        continue
+      }
+      entry.images = remaining
+      for (const image of removed) {
+        if (path.basename(image.file) === image.file) removedFiles.push(path.join(imagesDir(root), image.file))
+      }
+      kept.push(entry)
+    }
+    await writeIndex(root, kept)
+    for (const file of removedFiles) await fs.rm(file, { force: true }).catch(() => {})
+    for (const entry of removedEntries) await removeEntryFiles(root, entry)
     return kept.map(toWire)
   })
 }

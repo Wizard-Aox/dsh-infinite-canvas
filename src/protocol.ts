@@ -201,6 +201,7 @@ export const HISTORY_API = {
   append: '/api/dsh-imagegen/history/append',
   remove: '/api/dsh-imagegen/history/remove',
   clear: '/api/dsh-imagegen/history/clear',
+  images: '/api/dsh-imagegen/history/images',
   categories: '/api/dsh-imagegen/history/categories',
   assign: '/api/dsh-imagegen/history/assign',
   title: '/api/dsh-imagegen/history/title',
@@ -219,6 +220,7 @@ export const GALLERY_API = {
   clear: '/api/dsh-imagegen/gallery/clear',
   tags: '/api/dsh-imagegen/gallery/tags',
   folders: '/api/dsh-imagegen/gallery/folders',
+  images: '/api/dsh-imagegen/gallery/images',
   image: '/api/dsh-imagegen/gallery/image',
 } as const
 
@@ -227,6 +229,8 @@ export const GALLERY_FOLDER_NAME_LIMIT = 80
 export interface GalleryFolder {
   id: string
   name: string
+  /** Parent folder; omitted means top level. */
+  parentId?: string
 }
 
 export interface GalleryContents {
@@ -241,10 +245,44 @@ export interface GalleryPlacement {
 }
 
 export type GalleryFolderAction =
-  | { action: 'create'; name: string }
+  | { action: 'create'; name: string; parentId?: string | null }
   | { action: 'rename'; folderId: string; name: string }
   | { action: 'remove'; folderId: string }
   | { action: 'move'; folderId: string | null; entryIds: string[] }
+
+export interface GalleryFolderResult extends GalleryContents {
+  /** Present for a create action so the caller can focus the new folder. */
+  folder?: GalleryFolder
+}
+
+/** One image inside a multi-image history/gallery entry. */
+export interface GalleryImageRef {
+  entryId: string
+  imageIndex: number
+}
+
+export type GalleryImagesAction =
+  | { action: 'move'; folderId: string | null; images: GalleryImageRef[] }
+  | { action: 'remove'; images: GalleryImageRef[] }
+
+/** Host-side temporary upload area for the image manager. */
+export const TEMP_UPLOAD_API = {
+  list: '/api/dsh-imagegen/image-manager/temp/list',
+  upload: '/api/dsh-imagegen/image-manager/temp/upload',
+  remove: '/api/dsh-imagegen/image-manager/temp/remove',
+  image: '/api/dsh-imagegen/image-manager/temp/image',
+} as const
+
+export interface TempUploadedImage {
+  id: string
+  name: string
+  mime: string
+  width: number
+  height: number
+  bytes: number
+  createdAt: number
+  url: string
+}
 
 /** Host-persisted infinite canvas projects and their content-addressed assets. */
 export const CANVAS_API = {
@@ -1434,4 +1472,3 @@ export interface HistoryEntryInput extends EcommerceTaskMeta, IterationMeta {
   comparisonModels?: string[]
   canvas?: CanvasTaskMeta
 }
-
