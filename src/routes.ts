@@ -33,13 +33,11 @@ import { addTempUploads, listTempUploads, readTempUpload, removeTempUploads } fr
 import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryImagesAction, GalleryPlacement, TempUploadedImage } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
 import { buildFilePreview } from './file-preview.ts'
-import { listTemplates, readTemplateImage, refreshTemplates, sampleTemplates } from './templates-store.ts'
-import { addTemplateFavorite, listTemplateFavorites, removeTemplateFavorite } from './template-favorites.ts'
 import { testStorage, type StorageSyncConfig } from './storage-sync.ts'
 import { checkForUpdate, CURRENT_VERSION, installUpdate, updateInstallTarget, type UpdateHostContext } from './updater.ts'
 import { IMAGE_PRESETS } from './presets.ts'
 import { clearDiagnostics, listDiagnostics } from './diagnostics-store.ts'
-import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DEFAULT_TEMPLATE_SOURCE_ID, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, isTemplateSourceId, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample } from './protocol.ts'
+import { AGENT_IMAGE_API, CANVAS_API, CANVAS_SKILL_API, CLIENT_BOOT_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, STORAGE_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, UPDATE_API, USAGE_API, isChannelProtocolPreference, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView } from './protocol.ts'
 
 /** Cap on JSON request bodies (settings ops and generate payloads are small). */
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
@@ -166,19 +164,6 @@ export interface ImageGenRoutesDeps {
   canvas?: CanvasBackend
   /** Browser mirror for the Agent canvas tools (absent on non-GUI hosts). */
   presence?: CanvasPresence
-  /** Overrideable template-library backend, primarily for host integration tests. */
-  templates?: {
-    list: (sourceId: string) => Promise<TemplateListResult>
-    refresh: (sourceId: string) => Promise<TemplateRefreshResult>
-    sample: (count: number) => Promise<TemplateSample[]>
-    readImage: (sourceId: string, file: string) => Promise<{ data: Buffer; mime: string } | undefined>
-  }
-  /** Overrideable template-favorites backend, primarily for host integration tests. */
-  favorites?: {
-    list: () => Promise<TemplateFavorite[]>
-    add: (sourceId: string, item: TemplateFavorite['case']) => Promise<TemplateFavorite[]>
-    remove: (key: string) => Promise<TemplateFavorite[]>
-  }
   /** Resolve the redacted ImgBB setting on the host only. */
   resolveShareKey?: () => string
   /** Resolve the object-storage sync settings (with the real secret). */
@@ -307,13 +292,6 @@ function promptSourceOf(endpoint: PromptEndpoint): Record<string, unknown> {
     ...endpoint.channelId === undefined ? {} : { channelId: endpoint.channelId },
     ...endpoint.channelName === undefined ? {} : { channelName: endpoint.channelName },
   }
-}
-
-/** Validate the { source } body of a template-library request. */
-function templateSourceOf(body: Record<string, unknown> | undefined): string | undefined {
-  const raw = body?.source
-  if (raw === undefined || raw === '') return DEFAULT_TEMPLATE_SOURCE_ID
-  return typeof raw === 'string' && isTemplateSourceId(raw) ? raw : undefined
 }
 
 /** Validate the body of a canvas skill run (projected from the browser). */
@@ -664,17 +642,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     readImage: readGalleryImage,
   }
   const canvas = deps.canvas ?? canvasStore
-  const templates = deps.templates ?? {
-    list: listTemplates,
-    refresh: refreshTemplates,
-    sample: sampleTemplates,
-    readImage: readTemplateImage,
-  }
-  const favorites = deps.favorites ?? {
-    list: listTemplateFavorites,
-    add: addTemplateFavorite,
-    remove: removeTemplateFavorite,
-  }
   const resolvePrompt: (override?: PromptEndpointOverride) => PromptEndpoint = deps.resolvePrompt
     ?? (() => ({ apiUrl: '', apiKey: '', model: '', origin: 'none' }))
   const resolveImageModels = deps.resolveImageModels ?? (() => normalizeImageModels(undefined))
@@ -2295,160 +2262,6 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
           writeJson(res, 200, await deps.skillLibrary.configApply({ name, ...parseSkillLanguage(body) }))
         } catch (error) {
           writeJson(res, 200, { ok: false, code: 'config-apply-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // --------------------------------------------------- templates list
-    {
-      kind: 'exact',
-      path: TEMPLATES_API.list,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const sourceId = templateSourceOf(body)
-        if (sourceId === undefined) {
-          writeJson(res, 200, { ok: false, code: 'templates-source-unknown', message: `未知的模板库来源：${String(body?.source ?? '')}` })
-          return
-        }
-        try {
-          const result = await templates.list(sourceId)
-          writeJson(res, 200, { ok: true, ...result })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'templates-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // ------------------------------------------------- templates refresh
-    {
-      kind: 'exact',
-      path: TEMPLATES_API.refresh,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const sourceId = templateSourceOf(body)
-        if (sourceId === undefined) {
-          writeJson(res, 200, { ok: false, code: 'templates-source-unknown', message: `未知的模板库来源：${String(body?.source ?? '')}` })
-          return
-        }
-        try {
-          const result = await templates.refresh(sourceId)
-          writeJson(res, 200, { ok: true, ...result })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'templates-refresh-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // --------------------------------------------- templates random sample
-    {
-      kind: 'exact',
-      path: TEMPLATES_API.sample,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const requested = Number(body?.count)
-        const count = Number.isFinite(requested) ? requested : 9
-        try {
-          writeJson(res, 200, { ok: true, samples: await templates.sample(count) })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'templates-sample-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // -------------------------------------- templates image (prefix, proxied)
-    {
-      kind: 'prefix',
-      path: TEMPLATES_API.image,
-      handler: async (req, res) => {
-        if (!authorize(req, res)) return
-        if (req.method !== 'GET') {
-          writeJson(res, 405, { error: `method not allowed: ${req.method}` })
-          return
-        }
-        // Source-scoped: /image/<sourceId>/<file> (file names collide across
-        // sources, so the pool on disk is per source).
-        const raw = imageFileFrom(req.url, TEMPLATES_API.image)
-        const slash = raw?.indexOf('/') ?? -1
-        const sourceId = slash > 0 ? raw!.slice(0, slash) : ''
-        const file = slash > 0 ? raw!.slice(slash + 1) : ''
-        if (sourceId === '' || !isTemplateSourceId(sourceId) || file === '') {
-          writeJson(res, 404, { error: 'not found' })
-          return
-        }
-        const found = await templates.readImage(sourceId, file)
-        if (found === undefined) {
-          writeJson(res, 404, { error: 'not found' })
-          return
-        }
-        res.writeHead(200, {
-          'content-type': found.mime,
-          'content-length': found.data.length,
-          // Cached on disk by the host; reference images are immutable per name.
-          'cache-control': 'private, max-age=86400',
-        })
-        res.end(found.data)
-      },
-    },
-    // ------------------------------------------ template favorites: list
-    {
-      kind: 'exact',
-      path: TEMPLATE_FAVORITES_API.list,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        try {
-          writeJson(res, 200, { ok: true, favorites: await favorites.list() })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'template-favorites-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // ------------------------------------------- template favorites: add
-    {
-      kind: 'exact',
-      path: TEMPLATE_FAVORITES_API.add,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const sourceId = templateSourceOf(body)
-        const rawCase = body?.case
-        if (sourceId === undefined || rawCase === null || typeof rawCase !== 'object') {
-          writeJson(res, 200, { ok: false, code: 'template-favorite-invalid', message: '收藏请求缺少有效的来源或模板数据' })
-          return
-        }
-        const record = rawCase as Record<string, unknown>
-        const id = typeof record.id === 'number' && Number.isFinite(record.id)
-          ? String(record.id)
-          : typeof record.id === 'string'
-            ? record.id.trim()
-            : ''
-        const title = typeof record.title === 'string' ? record.title.trim() : ''
-        const prompt = typeof record.prompt === 'string' ? record.prompt.trim() : ''
-        if (id === '' || title === '' || prompt === '') {
-          writeJson(res, 200, { ok: false, code: 'template-favorite-invalid', message: '收藏请求缺少有效的模板数据' })
-          return
-        }
-        try {
-          writeJson(res, 200, { ok: true, favorites: await favorites.add(sourceId, rawCase as TemplateFavorite['case']) })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'template-favorites-failed', message: messageOf(error) })
-        }
-      },
-    },
-    // ---------------------------------------- template favorites: remove
-    {
-      kind: 'exact',
-      path: TEMPLATE_FAVORITES_API.remove,
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readJsonBody(req)
-        const key = typeof body?.key === 'string' ? body.key : ''
-        if (key === '') {
-          writeJson(res, 200, { ok: false, code: 'template-favorite-invalid', message: '取消收藏请求缺少模板标识' })
-          return
-        }
-        try {
-          writeJson(res, 200, { ok: true, favorites: await favorites.remove(key) })
-        } catch (error) {
-          writeJson(res, 200, { ok: false, code: 'template-favorites-failed', message: messageOf(error) })
         }
       },
     },

@@ -29,7 +29,6 @@ import { IMAGEGEN_SETTINGS_NAMESPACE, isChannelProtocolPreference, isSubscriptio
 import { makeRoutes, type SettingsSeam } from './routes.ts'
 import type { RemoteAccessConnection } from './remote-access.ts'
 import { SubscriptionManager } from './subscription/manager.ts'
-import { syncAllTemplates } from './templates-store.ts'
 import { setStorageSyncHandler, putObject, type StorageSyncConfig } from './storage-sync.ts'
 import { tierOfExternalSkill } from './skills-catalog.ts'
 
@@ -346,8 +345,6 @@ export { registerAgentImageTools, resolveAgentImageModel } from './agent-image-t
 export { CanvasPresence } from './canvas-presence.ts'
 export { latestSessionImage, registerEditImageCommand } from './edit-image-command.ts'
 export { appendGallery, clearGallery, listGallery, readGalleryImage, removeGallery, updateGalleryTags } from './gallery-store.ts'
-export { listTemplates, readTemplateImage, refreshTemplates, sampleTemplates, syncAllTemplates, clearTemplateMemo } from './templates-store.ts'
-export { addTemplateFavorite, clearTemplateFavoritesMemo, listTemplateFavorites, removeTemplateFavorite } from './template-favorites.ts'
 export { putObject, setStorageSyncHandler, testStorage, type StorageSyncConfig } from './storage-sync.ts'
 export { PptProgressMonitor, pptActivity } from './ppt-progress.ts'
 export { runDeckPipeline, type DeckPipelineDeps, type DeckPipelineResult } from './ppt-deck-pipeline.ts'
@@ -1265,23 +1262,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
           skillLibrary,
         })
         const disposers = routes.map(route => ctx.webServer.register(route))
-        // Background template sync: the upstream sources update on their own
-        // schedule, so pull every one of them shortly after start and then
-        // twice a day while the plugin stays enabled. Best-effort: failures
-        // keep the last good snapshot (bundled or previously refreshed).
-        const TEMPLATE_SYNC_INITIAL_DELAY_MS = 30_000
-        const TEMPLATE_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000
-        let syncTimer: NodeJS.Timeout | undefined
-        const runSync = (): void => {
-          if (!resolve().enabled) return
-          void syncAllTemplates().catch(() => { /* keep the last good snapshot */ })
-        }
-        const startTimer = setTimeout(runSync, TEMPLATE_SYNC_INITIAL_DELAY_MS)
-        syncTimer = setInterval(runSync, TEMPLATE_SYNC_INTERVAL_MS)
-        syncTimer.unref?.()
         return () => {
-          clearTimeout(startTimer)
-          clearInterval(syncTimer)
           for (const dispose of disposers) dispose()
         }
       },

@@ -3,7 +3,7 @@
  * data access path the panel uses — plain fetch, same origin.
  */
 
-import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, TEMPLATE_FAVORITES_API, TEMPLATES_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type TemplateCase, type TemplateFavorite, type TemplateListResult, type TemplateRefreshResult, type TemplateSample, type UpdateInfo } from '../protocol.ts'
+import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type UpdateInfo } from '../protocol.ts'
 import { SHARE_API, TEMP_UPLOAD_API } from '../protocol.ts'
 import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryPlacement, TempUploadedImage } from '../protocol.ts'
 import { activeImageGenLanguage } from './helpers.ts'
@@ -592,39 +592,6 @@ export class ImageGenApi {
     return (await readEnvelope<{ ok: true; cancelled: boolean }>(response)).cancelled
   }
 
-  /** Fetch one template source's list (bundled snapshot or refreshed copy). */
-  async templatesList(sourceId: string): Promise<TemplateListResult> {
-    const response = await fetch(TEMPLATES_API.list, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: sourceId }) })
-    const body = await readEnvelope<TemplateListResult & { ok: true }>(response)
-    return {
-      sourceId: body.sourceId,
-      cases: body.cases,
-      total: body.total,
-      origin: body.origin,
-      repository: body.repository,
-      fetchedAt: body.fetchedAt,
-    }
-  }
-
-  /** Re-download one template source's list from its upstream mirror (host-side). */
-  async templatesRefresh(sourceId: string): Promise<TemplateRefreshResult> {
-    const response = await fetch(TEMPLATES_API.refresh, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: sourceId }) })
-    const body = await readEnvelope<TemplateRefreshResult & { ok: true }>(response)
-    return { sourceId: body.sourceId, total: body.total, fetchedAt: body.fetchedAt }
-  }
-
-  /** Draw random cases across every source (studio inspiration wall). */
-  async templatesSample(count: number): Promise<TemplateSample[]> {
-    const response = await fetch(TEMPLATES_API.sample, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ count }) })
-    return (await readEnvelope<{ ok: true; samples: TemplateSample[] }>(response)).samples
-  }
-
-  /** List the host-persisted template favorites. */
-  async favoritesList(): Promise<TemplateFavorite[]> {
-    const response = await fetch(TEMPLATE_FAVORITES_API.list, { method: 'POST' })
-    return (await readEnvelope<{ ok: true; favorites: TemplateFavorite[] }>(response)).favorites
-  }
-
   /** Reveal one of the host data folders in the OS file manager. */
   async openDataFolder(folder: 'history' | 'gallery' | 'root' = 'root'): Promise<{ ok: boolean; path?: string; message?: string }> {
     const response = await fetch(DATA_FOLDER_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder }) })
@@ -637,23 +604,4 @@ export class ImageGenApi {
     return await readEnvelope<{ ok: true; ms: number; key: string }>(response)
   }
 
-  /** Star one template (the host keeps a full case snapshot). */
-  async favoritesAdd(sourceId: string, item: TemplateCase): Promise<TemplateFavorite[]> {
-    const response = await fetch(TEMPLATE_FAVORITES_API.add, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ source: sourceId, case: item }),
-    })
-    return (await readEnvelope<{ ok: true; favorites: TemplateFavorite[] }>(response)).favorites
-  }
-
-  /** Unstar one template by its favorites key. */
-  async favoritesRemove(key: string): Promise<TemplateFavorite[]> {
-    const response = await fetch(TEMPLATE_FAVORITES_API.remove, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ key }),
-    })
-    return (await readEnvelope<{ ok: true; favorites: TemplateFavorite[] }>(response)).favorites
-  }
 }
