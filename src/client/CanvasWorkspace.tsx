@@ -3321,12 +3321,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       setComposerQuality(typeof metadata.quality === 'string' && ['auto', '1k', '2k', '4k'].includes(metadata.quality) ? metadata.quality : 'auto')
       setComposerCount(typeof metadata.count === 'number' && Number.isFinite(metadata.count) ? Math.min(4, Math.max(1, Math.round(metadata.count))) : 1)
     }
-    // Adopt the model chosen on a connected image node, so the node-level model
-    // selector drives the generation it feeds.
-    const upstreamChoice = upstream
-      .filter(node => node.type === 'image')
-      .map(node => resolveModelChoice(modelGroups, { channelId: nodeMetadata(node).channelId, model: nodeMetadata(node).model }, defaultChannelId))
-      .find(choice => modelGroups.some(group => group.id === choice.channelId && group.models.includes(choice.model)))
     const rememberedChoice = isConfigTarget && typeof metadata.model === 'string' && metadata.model.trim() !== ''
       ? resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
       : undefined
@@ -3334,10 +3328,9 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       && modelGroups.some(group => group.id === rememberedChoice.channelId && group.models.includes(rememberedChoice.model))
       ? rememberedChoice
       : undefined
-    const nextChoice = validRemembered ?? upstreamChoice
-    if (nextChoice !== undefined) {
-      setComposerChannelId(nextChoice.channelId)
-      setComposerModel(nextChoice.model)
+    if (validRemembered !== undefined) {
+      setComposerChannelId(validRemembered.channelId)
+      setComposerModel(validRemembered.model)
     } else if (isConfigTarget) {
       const fallback = resolveModelChoice(modelGroups, { channelId: '', model: '' }, defaultChannelId)
       setComposerChannelId(fallback.channelId)
@@ -4210,22 +4203,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           <IconButton name="removeBg" label={tt('canvas.removeBackground')} disabled={busyLabel !== undefined} onClick={() => { void removeNodeBackground(node) }} />
           <IconButton name="text" label={tt('poster.title')} disabled={busyLabel !== undefined} onClick={() => { if (document !== null) setPosterTarget({ canvasId: document.id, nodeId: node.id }) }} />
           <IconButton name="layers" label={tt('canvas.splitLayers')} disabled={busyLabel !== undefined} onClick={() => { void splitLayers(node) }} />
-          <span className={css.toolbarDivider} aria-hidden="true" />
-          <ModelPicker
-            groups={modelGroups}
-            value={resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)}
-            variant="toolbar"
-            channelLabel={tt('model.channel')}
-            modelLabel={tt('model.label')}
-            channelPlaceholder={tt('model.channelPlaceholder')}
-            emptyLabel={tt('canvas.modelPlaceholder')}
-            ariaLabel={tt('canvas.nodeModel')}
-            disabled={busyLabel !== undefined}
-            onChange={choice => patchNode(node.id, {
-              model: choice.model === '' ? undefined : choice.model,
-              channelId: choice.channelId === '' ? undefined : choice.channelId,
-            })}
-          />
           <span className={css.toolbarDivider} aria-hidden="true" />
           <IconButton name="expand" label={tt('canvas.preview.expand')} onClick={() => { openImageNode(node) }} />
           <IconButton name="download" label={tt('canvas.download')} onClick={() => downloadNode(node)} />
