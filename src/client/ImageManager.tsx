@@ -154,6 +154,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set())
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
   const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null)
+  const [moveExpanded, setMoveExpanded] = useState<Set<string>>(() => new Set())
+  const [selectedMoveTarget, setSelectedMoveTarget] = useState<{ folderId: string | null } | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<DeleteConfirm | null>(null)
   const [previewItem, setPreviewItem] = useState<ManagerImage | null>(null)
   const [previewView, setPreviewView] = useState<{ scale: number; x: number; y: number }>({ scale: 1, x: 0, y: 0 })
@@ -503,7 +505,33 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const openMoveDialog = (items: ManagerImage[]): void => {
     if (items.length === 0 || busy) return
     setError(null)
+    setMoveExpanded(new Set())
+    setSelectedMoveTarget(null)
     setMoveDialog({ source: items[0]!.source, items })
+  }
+
+  const toggleMoveFolderExpanded = (folderId: string): void => {
+    setMoveExpanded(previous => {
+      const next = new Set(previous)
+      if (next.has(folderId)) next.delete(folderId)
+      else next.add(folderId)
+      return next
+    })
+  }
+
+  const folderPathText = (folderId: string | null): string => {
+    if (folderId === null) return tt('canvas.imageManager.rootFolder')
+    const names: string[] = []
+    const seen = new Set<string>()
+    let id: string | null = folderId
+    while (id !== null && !seen.has(id)) {
+      seen.add(id)
+      const folder = folderById.get(id)
+      if (folder === undefined) break
+      names.unshift(folder.name)
+      id = folder.parentId ?? null
+    }
+    return [tt('canvas.imageManager.rootFolder'), ...names].join(' / ')
   }
 
   const moveImagesToFolder = async (targetFolderId: string | null): Promise<void> => {
@@ -675,6 +703,40 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         </span> : null}
       </div>
       {expanded && children.length > 0 ? renderFolderBranch(folder.id, depth + 1) : null}
+    </div>
+  })
+
+  const renderMoveFolderBranch = (parentId: string | null, depth: number): ReactNode => childrenOf(parentId).map(folder => {
+    const children = childrenOf(folder.id)
+    const expanded = moveExpanded.has(folder.id)
+    const selected = selectedMoveTarget?.folderId === folder.id
+    return <div key={folder.id} className={css.moveBranch}>
+      <div
+        className={css.moveDestinationRow}
+        data-selected={selected ? '' : undefined}
+        style={{ paddingLeft: 4 + depth * 16 }}
+      >
+        {children.length > 0
+          ? <button
+              type="button"
+              className={css.moveChevron}
+              aria-label={expanded ? tt('canvas.imageManager.collapseFolder') : tt('canvas.imageManager.expandFolder')}
+              title={expanded ? tt('canvas.imageManager.collapseFolder') : tt('canvas.imageManager.expandFolder')}
+              onClick={() => { toggleMoveFolderExpanded(folder.id) }}
+            >{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</button>
+          : <span className={css.moveChevronSpacer} aria-hidden="true" />}
+        <button
+          type="button"
+          className={css.moveDestination}
+          title={folderPathText(folder.id)}
+          disabled={busy}
+          onClick={() => { setSelectedMoveTarget({ folderId: folder.id }) }}
+        >
+          {expanded && children.length > 0 ? <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" /> : <Folder size={14} strokeWidth={1.7} aria-hidden="true" />}
+          <span>{folder.name}</span>
+        </button>
+      </div>
+      {expanded && children.length > 0 ? renderMoveFolderBranch(folder.id, depth + 1) : null}
     </div>
   })
 
@@ -889,25 +951,38 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
             <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} disabled={busy} onClick={() => { setMoveDialog(null) }}><X size={14} /></button>
           </header>
           <div className={css.moveDestinations}>
-            <button type="button" className={css.moveDestination} disabled={busy} onClick={() => { void moveImagesToFolder(null) }}>
-              <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />
-              <span>{tt('canvas.imageManager.moveRoot')}</span>
-            </button>
-            {folderOptions.map(({ folder, depth }) => <button
-              key={folder.id}
-              type="button"
-              className={css.moveDestination}
-              style={{ paddingLeft: 14 + depth * 16 }}
-              disabled={busy}
-              onClick={() => { void moveImagesToFolder(folder.id) }}
+            <div
+              className={css.moveDestinationRow}
+              data-selected={selectedMoveTarget !== null && selectedMoveTarget.folderId === null ? '' : undefined}
+              style={{ paddingLeft: 4 }}
             >
-              <Folder size={14} strokeWidth={1.7} aria-hidden="true" />
-              <span>{folder.name}</span>
-            </button>)}
+              <span className={css.moveChevronSpacer} aria-hidden="true" />
+              <button
+                type="button"
+                className={css.moveDestination}
+                disabled={busy}
+                onClick={() => { setSelectedMoveTarget({ folderId: null }) }}
+              >
+                <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />
+                <span>{tt('canvas.imageManager.moveRoot')}</span>
+              </button>
+            </div>
+            {renderMoveFolderBranch(null, 0)}
             {folderOptions.length === 0 ? <p className={css.managerDialogHint}>{tt('canvas.imageManager.moveEmpty')}</p> : null}
           </div>
           <footer className={css.managerDialogFooter}>
+            <span className={css.managerDialogSelection}>
+              {selectedMoveTarget === null
+                ? tt('canvas.imageManager.movePick')
+                : tt('canvas.imageManager.moveTarget', { path: folderPathText(selectedMoveTarget.folderId) })}
+            </span>
             <button type="button" className={css.managerButton} disabled={busy} onClick={() => { setMoveDialog(null) }}>{tt('canvas.imageManager.cancel')}</button>
+            <button
+              type="button"
+              className={`${css.managerButton} ${css.managerButtonPrimary}`}
+              disabled={busy || selectedMoveTarget === null}
+              onClick={() => { if (selectedMoveTarget !== null) void moveImagesToFolder(selectedMoveTarget.folderId) }}
+            >{moveDialog.source === 'gallery' ? tt('canvas.imageManager.confirmMove') : tt('canvas.imageManager.confirmAdd')}</button>
           </footer>
         </div>
       </div> : null}
