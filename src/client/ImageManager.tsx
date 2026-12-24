@@ -12,8 +12,9 @@
  * management and per-image operations.
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import {
-  Check, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
+  Check, ChevronDown, ChevronRight, Eye, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
   Pencil, Trash2, Upload, X,
 } from 'lucide-react'
 import type { ImageGenApi } from './api.ts'
@@ -154,6 +155,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
   const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<DeleteConfirm | null>(null)
+  const [previewItem, setPreviewItem] = useState<ManagerImage | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ item: ManagerImage; x: number; y: number } | null>(null)
 
   const folders = galleryContents.folders
   const entries = galleryContents.entries
@@ -175,17 +178,25 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   }, [api])
 
   useEffect(() => {
-    if (confirmDialog === null && moveDialog === null) return
+    if (confirmDialog === null && moveDialog === null && previewItem === null && contextMenu === null) return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       event.stopImmediatePropagation()
+      if (previewItem !== null) {
+        setPreviewItem(null)
+        return
+      }
+      if (contextMenu !== null) {
+        setContextMenu(null)
+        return
+      }
       if (busy) return
       if (confirmDialog !== null) setConfirmDialog(null)
       else if (moveDialog !== null) setMoveDialog(null)
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => { window.removeEventListener('keydown', onKeyDown, true) }
-  }, [confirmDialog, moveDialog, busy])
+  }, [confirmDialog, moveDialog, previewItem, contextMenu, busy])
 
   const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder] as const)), [folders])
   const foldersByParent = useMemo(() => {
@@ -608,6 +619,19 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
       tabIndex={0}
       data-selected={isSelected ? '' : undefined}
       onClick={() => { toggleSelected(item.key) }}
+      onDoubleClick={event => {
+        if (event.target instanceof Element && event.target.closest('button') !== null) return
+        event.preventDefault()
+        event.stopPropagation()
+        setContextMenu(null)
+        setPreviewItem(item)
+      }}
+      onContextMenu={event => {
+        if (event.target instanceof Element && event.target.closest('button') !== null) return
+        event.preventDefault()
+        event.stopPropagation()
+        setContextMenu({ item, x: event.clientX, y: event.clientY })
+      }}
       onKeyDown={event => {
         if (event.target !== event.currentTarget) return
         if (event.key === 'Enter' || event.key === ' ') {
@@ -833,5 +857,56 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         </div>
       </div> : null}
     </section>
+
+    {contextMenu !== null ? createPortal(<>
+      <div
+        className={css.imageManagerContextScrim}
+        onPointerDown={() => { setContextMenu(null) }}
+        onContextMenu={event => { event.preventDefault(); setContextMenu(null) }}
+      />
+      <div
+        className={css.imageManagerContextMenu}
+        style={{
+          left: Math.max(8, Math.min(contextMenu.x, (globalThis.innerWidth || 1024) - 196)),
+          top: Math.max(8, Math.min(contextMenu.y, (globalThis.innerHeight || 768) - 132)),
+        }}
+        role="menu"
+        aria-label={tt('canvas.imageManager.imageActions')}
+        onPointerDown={event => { event.stopPropagation() }}
+      >
+        <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); setPreviewItem(item) }}>
+          <Eye size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.viewImage')}
+        </button>
+        <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); openMoveDialog([item]) }}>
+          <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.moveTo')}
+        </button>
+        <button type="button" role="menuitem" className={css.imageManagerContextDanger} onClick={() => { const item = contextMenu.item; setContextMenu(null); askDeleteImages([item]) }}>
+          <Trash2 size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.delete')}
+        </button>
+      </div>
+    </>, globalThis.document.body) : null}
+
+    {previewItem !== null ? createPortal(<div
+      className={css.imageManagerPreviewOverlay}
+      role="dialog"
+      aria-modal="true"
+      aria-label={previewItem.prompt}
+      onPointerDown={() => { setPreviewItem(null) }}
+      onContextMenu={event => { event.preventDefault() }}
+    >
+      <div className={css.imageManagerPreviewPanel} onPointerDown={event => { event.stopPropagation() }}>
+        <header className={css.imageManagerPreviewHeader}>
+          <strong title={previewItem.prompt}>{previewItem.prompt}</strong>
+          <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} onClick={() => { setPreviewItem(null) }}><X size={15} /></button>
+        </header>
+        <div className={css.imageManagerPreviewStage}>
+          <img src={previewItem.url} alt={previewItem.prompt} draggable={false} />
+        </div>
+        <footer className={css.imageManagerPreviewFooter}>
+          <div className={css.imageManagerPreviewMeta}>{previewItem.meta}</div>
+          {previewItem.source !== 'temp' ? <p className={css.imageManagerPreviewPrompt}>{previewItem.prompt}</p> : null}
+        </footer>
+      </div>
+    </div>, globalThis.document.body) : null}
   </div>
 }

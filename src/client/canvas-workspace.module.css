@@ -3968,3 +3968,168 @@
   font-size: 12.5px;
   line-height: 1.6;
 }
+
+/* Image-manager right-click menu and enlarged preview. */
+
+.imageManagerContextScrim {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+}
+
+.imageManagerContextMenu {
+  position: fixed;
+  z-index: 101;
+  min-width: 184px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-radius: 11px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 16px 40px rgb(15 23 42 / 26%);
+}
+
+.imageManagerContextMenu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.imageManagerContextMenu button:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.imageManagerContextMenu button.imageManagerContextDanger {
+  color: #e87878;
+}
+
+.imageManagerContextMenu button.imageManagerContextDanger:hover {
+  background: color-mix(in srgb, #e5484d 12%, transparent);
+  color: #f08a8a;
+}
+
+.imageManagerPreviewOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 102;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: rgb(10 14 22 / 74%);
+  backdrop-filter: blur(5px);
+}
+
+.imageManagerPreviewPanel {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 94vw);
+  height: min(820px, 88vh);
+  border-radius: 16px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 28px 72px rgb(0 0 0 / 46%);
+  overflow: hidden;
+}
+
+.imageManagerPreviewHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.imageManagerPreviewHeader strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.imageManagerPreviewHeader button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+
+.imageManagerPreviewHeader button:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.imageManagerPreviewStage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: #10141b;
+  overflow: hidden;
+}
+
+.imageManagerPreviewStage img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+  user-select: none;
+}
+
+.imageManagerPreviewFooter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+  padding: 9px 14px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
+.imageManagerPreviewMeta {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  min-height: 1em;
+}
+
+.imageManagerPreviewPrompt {
+  margin: 0;
+  max-height: 96px;
+  overflow: auto;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
