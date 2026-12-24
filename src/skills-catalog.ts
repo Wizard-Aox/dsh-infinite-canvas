@@ -134,10 +134,6 @@ export function builtinCanvasSkills(
       accepts: ['file', 'image'],
       output: 'text',
     },
-    // The deck pipeline stays implemented but is no longer advertised: it needs a
-    // user-installed skill plus a vision model, and its results were not good
-    // enough to show by default. `pptModeEnabled` turns the entry back on.
-    ...options.pptEnabled === false ? [] : [pptDescriptor(t, options)],
   ]
 }
 
@@ -162,7 +158,11 @@ function pptDescriptor(
   }
 }
 
-/** Long-running pipeline markers: a skill matching one of these runs an agent. */
+/**
+ * Long-running pipeline markers. The canvas no longer offers heavy-task skills;
+ * these markers are kept so external entries classified as heavy are filtered
+ * out of the canvas catalog and library.
+ */
 const HEAVY_SKILL_HINTS = [
   'ppt', 'pptx', 'slide', 'deck', 'keynote', 'presentation',
   'pdf', 'word', 'docx', 'excel', 'xlsx',
@@ -224,7 +224,10 @@ export function mergeExternalSkills(
   t: CatalogTranslate,
   options: { agentAvailable: boolean; configMissing?: (name: string) => string[] | undefined },
 ): CanvasSkillDescriptor[] {
-  return skills.map(skill => {
+  // Heavy-task skills (headless-agent pipelines such as image→PPT, document
+  // conversion, batch/export jobs) are intentionally not part of this plugin.
+  // Only lightweight model-backed canvas actions are surfaced.
+  return skills.filter(skill => tierOfExternalSkill(skill) !== 'heavy').map(skill => {
     const tier = tierOfExternalSkill(skill)
     const name = t('canvas.skills.externalName', { name: skill.name })
     const configMissing = options.configMissing?.(skill.name)

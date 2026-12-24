@@ -19,11 +19,6 @@
   user-select: none;
 }
 
-/* Keep the floating template icon outside the node workspace. */
-.root[data-template-gutter] {
-  padding-right: 54px;
-}
-
 .selectCursor { cursor: default; }
 .panCursor { cursor: grab; }
 .panCursor:active { cursor: grabbing; }
@@ -41,15 +36,149 @@
   background: var(--dsw-alias-bg-layer-1);
 }
 
-.projectSelect {
-  max-width: 180px;
+/* Canvas switcher: trigger in the top bar, project actions inside the list. */
+.projectSwitcher {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.projectTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
   height: 30px;
-  padding: 0 8px;
+  padding: 0 9px 0 10px;
   border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-l1);
   background: transparent;
   color: var(--dsw-alias-label-primary);
   font-size: 12.5px;
+  cursor: pointer;
+}
+
+.projectTrigger:hover:not(:disabled),
+.projectTrigger[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+
+.projectTrigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.projectTriggerLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.projectMenu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 90;
+  width: 288px;
+  max-height: min(60vh, 380px);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 16px 40px rgb(15 23 42 / 26%);
+}
+
+.projectGroupLabel {
+  padding: 6px 8px 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.projectDivider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--dsw-alias-border-l1);
+}
+
+.projectRow {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 32px;
+  padding: 1px 4px 1px 0;
+  border-radius: 8px;
+}
+
+.projectRow:hover,
+.projectRow[data-current] {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+
+.projectRow[data-confirm] {
+  background: color-mix(in srgb, #e5484d 16%, transparent);
+}
+
+.projectRowMain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.projectRowTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.projectRowActive {
+  flex: none;
+  margin-left: auto;
+  color: var(--dsw-alias-brand-primary, #4c8dff);
+  font-size: 7px;
+  line-height: 1;
+}
+
+.projectRowAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+
+.projectRowAction:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.projectRowAction[data-active] {
+  color: #e0a52b;
+}
+
+.projectRowAction[data-danger] {
+  background: #e5484d;
+  color: #fff;
 }
 
 .titleButton {
@@ -2825,4 +2954,3 @@
 }
 
 .fileOverlayBody .fileTableWrap { padding: 10px; }
-

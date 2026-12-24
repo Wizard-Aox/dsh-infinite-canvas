@@ -566,7 +566,9 @@ export class SkillRunner {
   async list(language?: string): Promise<CanvasSkillCatalog> {
     const t = this.translate(language)
     const registry = this.backend.registry
-    const agentAvailable = this.backend.agents?.available() === true && this.options.heavyEnabled()
+    // Heavy-task skills (headless agent runs) were cut from the canvas. The
+    // catalog only contains direct, lightweight model actions now.
+    const agentAvailable = false
     if (!this.options.enabled()) {
       return { skills: [], agentAvailable, registryAvailable: registry !== undefined, installed: [], reason: t('canvas.skills.disabled') }
     }
@@ -602,7 +604,6 @@ export class SkillRunner {
       installed: external.map(skill => skill.name),
       deckExecution: this.deckAvailability(t, external, agentAvailable),
       ...reason === undefined ? {} : { reason },
-      ...agentAvailable ? {} : { reason: reason ?? t('canvas.skills.needAgent') },
     }
   }
 
@@ -638,6 +639,7 @@ export class SkillRunner {
     const catalog = await this.list(request.language)
     const skill = catalog.skills.find(item => item.id === request.skillId)
     if (skill === undefined) throw new Error(t('canvas.skills.unknown'))
+    if (skill.tier === 'heavy') throw new Error(t('canvas.skills.unknown'))
     const document = await this.backend.canvas.read(request.canvasId)
     if (document === undefined) throw new Error(t('canvas.skills.canvasMissing'))
     const ids = resolveInputIds(document, request).slice(0, MAX_SKILL_INPUT_NODES)
@@ -652,8 +654,6 @@ export class SkillRunner {
     // A skill the target node cannot feed is a mis-click, not a run.
     const target = inputs.find(input => request.nodeIds.includes(input.node.id)) ?? inputs[0]!
     if (!skill.accepts.includes(target.node.type)) throw new Error(t('canvas.skills.incompatible'))
-    if (skill.tier === 'heavy' && !catalog.agentAvailable) throw new Error(t('canvas.skills.needAgent'))
-
     return this.startTask(request, skill, inputs)
   }
 

@@ -31,6 +31,7 @@ import type { RemoteAccessConnection } from './remote-access.ts'
 import { SubscriptionManager } from './subscription/manager.ts'
 import { syncAllTemplates } from './templates-store.ts'
 import { setStorageSyncHandler, putObject, type StorageSyncConfig } from './storage-sync.ts'
+import { tierOfExternalSkill } from './skills-catalog.ts'
 
 /**
  * The concrete driver contract behind `ctx.agents`. The registry's published
@@ -1031,7 +1032,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
       issueText: issueText(language),
     })
     const store = resolve().skillConfig
-    const entries = await Promise.all(library.entries.map(async entry => {
+    const entries = (await Promise.all(library.entries.map(async entry => {
       if (entry.path !== undefined) entryPathByName.set(entry.name, entry.path)
       const found = await readCanvasSkillConfig({
         name: entry.name,
@@ -1041,8 +1042,10 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
         issueText: configIssueText(language),
       })
       return found.view === undefined ? entry : { ...entry, config: found.view }
-    }))
-    return { ...library, entries }
+    }))).filter(entry => tierOfExternalSkill({ name: entry.name, description: entry.description }) !== 'heavy')
+    // Heavy-task pipelines are not offered anywhere in the canvas library.
+    const catalog = library.catalog.filter(item => tierOfExternalSkill({ name: item.name, description: '' }) !== 'heavy')
+    return { ...library, entries, catalog }
   }
   /** Merge one save request into both dictionaries and write them back. */
   const saveSkillValues = async (

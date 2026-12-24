@@ -282,7 +282,7 @@ interface UsageCounters {
   totals: Record<string, number>
 }
 
-type SettingsSectionId = 'channels' | 'prompt' | 'storage' | 'share' | 'skills' | 'general' | null
+type SettingsSectionId = 'channels' | 'prompt' | 'general' | null
 
 /**
  * One settings group card: a title row, one line of explanation, then content.
@@ -356,24 +356,18 @@ function SettingsGroup(props: {
 export type SettingsSurfaceMode = 'section' | 'tabs'
 
 /** Sub-tabs of the Plugins surface, in display order. */
-const PLUGINS_TABS = ['channels', 'storage', 'share', 'skills', 'general'] as const
+const PLUGINS_TABS = ['channels', 'general'] as const
 type PluginsTabId = typeof PLUGINS_TABS[number]
 
 /** Copy key of each sub-tab's label (the overview strip reuses the same keys). */
 const PLUGINS_TAB_LABELS: Record<PluginsTabId, ImageGenKey> = {
   channels: 'settings.summaryChannelsLabel',
-  storage: 'settings.summaryStorageLabel',
-  share: 'share.settings',
-  skills: 'settings.summarySkillsLabel',
   general: 'settings.summaryGeneralLabel',
 }
 
 /** Groups each sub-tab shows: channels and prompt enhancement belong together. */
 const PLUGINS_TAB_GROUPS: Record<PluginsTabId, ReadonlyArray<Exclude<SettingsSectionId, null>>> = {
   channels: ['channels', 'prompt'],
-  storage: ['storage'],
-  share: ['share'],
-  skills: ['skills'],
   general: ['general'],
 }
 
@@ -789,23 +783,9 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
       setLoadingPromptModels(false)
     }
   }
-  const shareKeyStored = props.secretSet('shareImgBBKey')
-  const shareSummary = t(shareKeyStored ? 'settings.summaryEnabled' : 'settings.summaryNotConfigured')
-  const storageSummary = state.storageEnabled.text === 'true' ? t('settings.summaryEnabled') : t('settings.summaryDisabled')
-  const skillsSummary = state.skillsEnabled.text === 'false' ? t('settings.summaryDisabled') : t('settings.summaryEnabled')
-  const generalSummary = state.enabled.text === 'false' ? t('settings.summaryDisabled') : t('settings.summaryEnabled')
-  const overallReady = readyChannels > 0
   const headerDescription = channels.length === 0
     ? t('settings.headerNeedsChannel')
     : t('settings.headerSummary', { channels: channels.length, models: totalModels })
-  const summaryItems: Array<{ id: Exclude<SettingsSectionId, null>; label: string; value: string; tone?: 'neutral' | 'ready' | 'attention' }> = [
-    { id: 'channels', label: t('settings.summaryChannelsLabel'), value: totalModels === 0 ? channelSummary : `${channelSummary} · ${t('channels.modelCount', { n: totalModels })}`, tone: readyChannels > 0 ? 'ready' : 'attention' },
-    { id: 'prompt', label: t('settings.summaryPromptLabel'), value: promptSummary },
-    { id: 'storage', label: t('settings.summaryStorageLabel'), value: storageSummary, tone: state.storageEnabled.text === 'true' ? 'ready' : 'neutral' },
-    { id: 'share', label: t('share.settings'), value: shareSummary, tone: shareKeyStored ? 'ready' : 'neutral' },
-    { id: 'skills', label: t('settings.summarySkillsLabel'), value: skillsSummary, tone: state.skillsEnabled.text === 'false' ? 'neutral' : 'ready' },
-    { id: 'general', label: t('settings.summaryGeneralLabel'), value: generalSummary, tone: state.enabled.text === 'false' ? 'attention' : 'ready' },
-  ]
   /** The sub-tab the Plugins surface shows; prompt enhancement lives under channels. */
   const pluginsTab: PluginsTabId = activeSection !== null && (PLUGINS_TABS as readonly string[]).includes(activeSection)
     ? activeSection as PluginsTabId
@@ -844,36 +824,6 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
           ))}
         </div>
       ) : null}
-
-      <section className={css.overview} data-overview="">
-        <div className={css.overviewHead}>
-          <div>
-            <h3 className={css.overviewTitle}>{t('settings.summaryTitle')}</h3>
-            <p className={css.overviewHint}>{t('settings.summaryHint')}</p>
-          </div>
-          <span className={css.healthBadge} data-state={overallReady ? 'ready' : 'attention'}>
-            {overallReady ? t('settings.summaryReady') : t('settings.summaryNeedsSetup')}
-          </span>
-          {/* Which build is actually loaded: the fastest way to tell a stale
-              client bundle from a broken setting when a user reports "no effect". */}
-          <span className={css.versionBadge} data-plugin-version={PLUGIN_VERSION}>v{PLUGIN_VERSION}</span>
-        </div>
-        <div className={css.summaryGrid}>
-          {summaryItems.map(item => (
-            <button
-              key={item.id}
-              type="button"
-              className={css.summaryCard}
-              data-active={groupExpanded(item.id) ? '' : undefined}
-              data-tone={item.tone ?? 'neutral'}
-              onClick={() => { openGroup(item.id) }}
-            >
-              <span className={css.summaryLabel}>{item.label}</span>
-              <strong className={css.summaryValue}>{item.value}</strong>
-            </button>
-          ))}
-        </div>
-      </section>
 
       <SettingsGroup
         id="channels"
@@ -1180,287 +1130,14 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
       </SettingsGroup>
 
       <SettingsGroup
-        id="storage"
-        title={t('settings.storageTitle')}
-        hint={t('settings.storageHint')}
-        summary={storageSummary}
-        tone={state.storageEnabled.text === 'true' ? 'ready' : 'neutral'}
-        hidden={!groupVisible('storage')}
-        expanded={groupExpanded('storage')}
-        collapsible={!isTabs}
-        onToggle={() => { openGroup('storage') }}
-      >
-      <ValueField
-        id="dsh-imagegen-settings-local-storage-path"
-        label={t('settings.localStoragePath')}
-        hint={t('settings.localStoragePathHint')}
-        placeholder="E:\\dsh-imagegen-data"
-        {...fieldProps}
-        {...state.localStoragePath}
-        onEdit={(text) => { props.edit('localStoragePath', text) }}
-        onReset={() => { props.resetField('localStoragePath') }}
-      />
-      <p className={css.hint}>{t('settings.historyRetention')}</p>
-      <BooleanField
-        id="dsh-imagegen-settings-storage-enabled"
-        label={t('settings.storageEnabled')}
-        hint={t('settings.storageHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.storageEnabled}
-        onEdit={(text) => { props.edit('storageEnabled', text) }}
-        onReset={() => { props.resetField('storageEnabled') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-storage-endpoint"
-        label={t('settings.storageEndpoint')}
-        hint={t('settings.storageEndpointHint')}
-        placeholder="https://bucket-appid.cos.ap-guangzhou.myqcloud.com"
-        {...fieldProps}
-        {...state.storageEndpoint}
-        onEdit={(text) => { props.edit('storageEndpoint', text) }}
-        onReset={() => { props.resetField('storageEndpoint') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-storage-region"
-        label={t('settings.storageRegion')}
-        hint={t('settings.storageRegionHint')}
-        placeholder="ap-guangzhou"
-        {...fieldProps}
-        {...state.storageRegion}
-        onEdit={(text) => { props.edit('storageRegion', text) }}
-        onReset={() => { props.resetField('storageRegion') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-storage-prefix"
-        label={t('settings.storagePrefix')}
-        hint={t('settings.storagePrefixHint')}
-        placeholder="dsh-imagegen"
-        {...fieldProps}
-        {...state.storagePrefix}
-        onEdit={(text) => { props.edit('storagePrefix', text) }}
-        onReset={() => { props.resetField('storagePrefix') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-storage-accesskey"
-        label={t('settings.storageAccessKey')}
-        hint={t('settings.storageAccessKeyHint')}
-        placeholder="AKID…"
-        {...fieldProps}
-        {...state.storageAccessKey}
-        onEdit={(text) => { props.edit('storageAccessKey', text) }}
-        onReset={() => { props.resetField('storageAccessKey') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-storage-secretkey"
-        label={t('settings.storageSecretKey')}
-        hint={t('settings.storageSecretKeyHint')}
-        placeholder="…"
-        secret
-        {...fieldProps}
-        {...state.storageSecretKey}
-        overridden={false}
-        onEdit={(text) => { props.edit('storageSecretKey', text) }}
-        onReset={() => { props.resetField('storageSecretKey') }}
-      />
-      <BooleanField
-        id="dsh-imagegen-settings-storage-gallery"
-        label={t('settings.storageSyncGallery')}
-        hint={t('settings.storageSyncGalleryHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.storageSyncGallery}
-        onEdit={(text) => { props.edit('storageSyncGallery', text) }}
-        onReset={() => { props.resetField('storageSyncGallery') }}
-      />
-      <BooleanField
-        id="dsh-imagegen-settings-storage-history"
-        label={t('settings.storageSyncHistory')}
-        hint={t('settings.storageSyncHistoryHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.storageSyncHistory}
-        onEdit={(text) => { props.edit('storageSyncHistory', text) }}
-        onReset={() => { props.resetField('storageSyncHistory') }}
-      />
-      <div className={css.modelSummary}>
-        <button
-          type="button"
-          className={css.addModel}
-          disabled={disabled || storageTesting}
-          onClick={() => {
-            setStorageTesting(true)
-            setStorageTestResult(null)
-            void props.storageTest().then(outcome => {
-              setStorageTestResult(outcome.ok
-                ? t('settings.storageTestOk', { ms: outcome.ms ?? 0 })
-                : t('settings.storageTestFailed', { error: outcome.message ?? 'error' }))
-            }).finally(() => { setStorageTesting(false) })
-          }}
-        >
-          {storageTesting ? t('settings.storageTesting') : t('settings.storageTest')}
-        </button>
-        {storageTestResult !== null ? <p className={css.failed} role="status">{storageTestResult}</p> : null}
-      </div>
-      <p className={css.hint}>{t('settings.storageKeyHint')}</p>
-      </SettingsGroup>
-
-      <SettingsGroup id="share" title={t('share.settings')} hint={t('share.hostedHint')} summary={shareSummary}
-        tone={shareKeyStored ? 'ready' : 'neutral'} hidden={!groupVisible('share')} expanded={groupExpanded('share')}
-        collapsible={!isTabs} onToggle={() => { openGroup('share') }}>
-        <ValueField id="dsh-imagegen-settings-share-imgbb-key" label="ImgBB API Key" hint={t('share.keyHint')}
-          placeholder={shareKeyStored ? '••••••••' : undefined} secret {...fieldProps} {...state.shareImgBBKey}
-          overridden={false} canClear={shareKeyStored} clearLabel={t('share.clearKey')}
-          onEdit={value => { props.edit('shareImgBBKey', value); setShareTestResult(null) }}
-          onClear={() => { props.resetField('shareImgBBKey'); setShareTestResult(null) }}
-          onReset={() => { props.resetField('shareImgBBKey'); setShareTestResult(null) }} />
-        <p className={css.hint}><a href="https://api.imgbb.com/" target="_blank" rel="noreferrer">{t('share.getKey')}</a></p>
-        <div className={css.modelSummary}>
-          <button type="button" className={css.addModel} disabled={disabled || shareTesting || (!shareKeyStored && state.shareImgBBKey.text.trim() === '')}
-            title={t('share.testHint')} onClick={() => {
-              setShareTesting(true)
-              setShareTestResult(null)
-              void props.shareTest().then(() => { setShareTestResult('ok') }, () => { setShareTestResult('failed') })
-                .finally(() => { setShareTesting(false) })
-            }}>
-            {t(shareTesting ? 'settings.storageTesting' : 'settings.storageTest')}
-          </button>
-          {shareTestResult !== null ? <p className={css.hint} role="status">{t(shareTestResult === 'ok' ? 'share.testOk' : 'share.failed')}</p> : null}
-        </div>
-        <p className={css.hint}>{t('share.testHint')}</p>
-      </SettingsGroup>
-
-      <SettingsGroup
-        id="skills"
-        title={t('settings.skillsTitle')}
-        hint={t('settings.skillsHint')}
-        summary={skillsSummary}
-        tone={state.skillsEnabled.text === 'false' ? 'neutral' : 'ready'}
-        hidden={!groupVisible('skills')}
-        expanded={groupExpanded('skills')}
-        collapsible={!isTabs}
-        onToggle={() => { openGroup('skills') }}
-      >
-      <BooleanField
-        id="dsh-imagegen-settings-skills-enabled"
-        label={t('settings.skillsEnabled')}
-        hint={t('settings.skillsEnabledHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.skillsEnabled}
-        onEdit={(text) => { props.edit('skillsEnabled', text) }}
-        onReset={() => { props.resetField('skillsEnabled') }}
-      />
-      <BooleanField
-        id="dsh-imagegen-settings-skills-heavy"
-        label={t('settings.allowHeavySkills')}
-        hint={t('settings.allowHeavySkillsHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.allowHeavySkills}
-        onEdit={(text) => { props.edit('allowHeavySkills', text) }}
-        onReset={() => { props.resetField('allowHeavySkills') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-skills-allowlist"
-        label={t('settings.skillAllowlist')}
-        hint={t('settings.skillAllowlistHint')}
-        placeholder="extract-content, image-to-editable-ppt"
-        {...fieldProps}
-        {...state.skillAllowlist}
-        onEdit={(text) => { props.edit('skillAllowlist', text) }}
-        onReset={() => { props.resetField('skillAllowlist') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-skills-output"
-        label={t('settings.skillOutputDir')}
-        hint={t('settings.skillOutputDirHint')}
-        placeholder=""
-        {...fieldProps}
-        {...state.skillOutputDir}
-        onEdit={(text) => { props.edit('skillOutputDir', text) }}
-        onReset={() => { props.resetField('skillOutputDir') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-skills-timeout"
-        label={t('settings.skillHeavyTimeout')}
-        hint={t('settings.skillHeavyTimeoutHint')}
-        placeholder="20"
-        {...fieldProps}
-        {...state.skillHeavyTimeoutMinutes}
-        onEdit={(text) => { props.edit('skillHeavyTimeoutMinutes', text) }}
-        onReset={() => { props.resetField('skillHeavyTimeoutMinutes') }}
-      />
-      <ValueField
-        id="dsh-imagegen-settings-skills-preset"
-        label={t('settings.skillAgentPreset')}
-        hint={t('settings.skillAgentPresetHint')}
-        placeholder=""
-        {...fieldProps}
-        {...state.skillAgentPreset}
-        onEdit={(text) => { props.edit('skillAgentPreset', text) }}
-        onReset={() => { props.resetField('skillAgentPreset') }}
-      />
-      <div className={css.modelSummary}>
-        <button
-          type="button"
-          className={css.addModel}
-          disabled={disabled || skillProbing}
-          onClick={() => {
-            setSkillProbing(true)
-            setSkillProbeResult(null)
-            void fetch(CANVAS_SKILL_API.list, { method: 'POST' })
-              .then(async response => await response.json() as { ok?: boolean; skills?: unknown[]; agentAvailable?: boolean; registryAvailable?: boolean })
-              .then(body => {
-                const total = Array.isArray(body.skills) ? body.skills.length : 0
-                setSkillProbeResult(t('settings.skillProbeOk', {
-                  count: total,
-                  agent: body.agentAvailable === true ? t('settings.skillProbeAgentOn') : t('settings.skillProbeAgentOff'),
-                }))
-              })
-              .catch(caught => { setSkillProbeResult(t('settings.storageTestFailed', { error: caught instanceof Error ? caught.message : String(caught) })) })
-              .finally(() => { setSkillProbing(false) })
-          }}
-        >
-          {skillProbing ? t('settings.skillProbing') : t('settings.skillProbe')}
-        </button>
-        {skillProbeResult !== null ? <p className={css.hint} role="status">{skillProbeResult}</p> : null}
-      </div>
-      </SettingsGroup>
-
-      <SettingsGroup
         id="general"
         title={t('settings.generalTitle')}
         hint={t('settings.generalHint')}
-        summary={generalSummary}
-        tone={state.enabled.text === 'false' ? 'attention' : 'ready'}
         hidden={!groupVisible('general')}
         expanded={groupExpanded('general')}
         collapsible={!isTabs}
         onToggle={() => { openGroup('general') }}
       >
-      <BooleanField
-        id="dsh-imagegen-settings-enabled"
-        label={t('settings.enabled')}
-        hint={t('settings.enabledHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.enabled}
-        onEdit={(text) => { props.edit('enabled', text) }}
-        onReset={() => { props.resetField('enabled') }}
-      />
       <BooleanField
         id="dsh-imagegen-settings-announce"
         label={t('settings.announceToAgent')}
@@ -1484,18 +1161,6 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
         {...state.allowAgentImageGeneration}
         onEdit={(text) => { props.edit('allowAgentImageGeneration', text) }}
         onReset={() => { props.resetField('allowAgentImageGeneration') }}
-      />
-      <BooleanField
-        id="dsh-imagegen-settings-sidebar-takeover"
-        label={t('settings.sidebarTakeover')}
-        hint={t('settings.sidebarTakeoverHint')}
-        inheritLabel={t('settings.inherit')}
-        onLabel={t('settings.on')}
-        offLabel={t('settings.off')}
-        {...fieldProps}
-        {...state.sidebarTakeover}
-        onEdit={(text) => { props.edit('sidebarTakeover', text) }}
-        onReset={() => { props.resetField('sidebarTakeover') }}
       />
       </SettingsGroup>
       <div className={css.footer} ref={commitBarRef}>

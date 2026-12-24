@@ -13,7 +13,7 @@ export const IMAGE_GEN_SECTION_ID = 'dsh-imagegen'
 export const OPEN_IMAGE_GEN_CONFIG_EVENT = 'dsh-imagegen:open-config'
 
 /** Settings groups an in-app prompt may reveal. */
-export type ImageGenConfigSection = 'skills' | 'share'
+export type ImageGenConfigSection = 'channels'
 
 /** Ask the host to open Settings and select the dsh-imagegen section. */
 let requestedSection: ImageGenConfigSection | undefined
@@ -23,7 +23,7 @@ export function takeImageGenConfigSection(): ImageGenConfigSection | undefined {
   return section
 }
 
-export function openImageGenConfig(section: ImageGenConfigSection = 'skills'): void {
+export function openImageGenConfig(section: ImageGenConfigSection = 'channels'): void {
   requestedSection = section
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent(OPEN_IMAGE_GEN_CONFIG_EVENT, { detail: { section } }))

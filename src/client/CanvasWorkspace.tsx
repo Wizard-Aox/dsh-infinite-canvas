@@ -8,8 +8,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Bold, BookOpen, ChevronDown, Copy, Download, Eraser, FileText as FileTextIcon, FolderX, Hand, Image as ImageIcon,
-  Layers, Map as MapIcon, Maximize, Maximize2, MousePointer2, Palette, Pencil, Plus, Redo2, Scissors, SendHorizonal, Sparkles, Star,
+  Bold, ChevronDown, Copy, Download, Eraser, FileText as FileTextIcon, FolderX, Hand, Image as ImageIcon,
+  Layers, Map as MapIcon, Maximize, Maximize2, MousePointer2, Palette, Pencil, PencilLine, Plus, Redo2, Scissors, SendHorizonal, Sparkles, Star,
   SquareDashedMousePointer, Trash2, Type, Undo2, Upload, Wand2, Wallpaper, X,
 } from 'lucide-react'
 import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument, CanvasFileKind, CanvasLayerInfo, CanvasLayerPlanItem, CanvasNode, CanvasRect, CanvasSkillConfigApplyResult, CanvasSkillConfigField, CanvasSkillConfigSaveResult, CanvasSkillConfigStep, CanvasSkillConfigView, CanvasSkillDescriptor, CanvasSkillLibrary, CanvasSkillOutput, CanvasSkillRunRequest, CanvasSkillTask, CanvasSketchStroke, GenerateRequest, GenerationTask, HistoryEntry } from '../protocol.ts'
@@ -20,7 +20,6 @@ import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, contai
 import { PosterEditor } from './PosterEditor.tsx'
 import { MaskEditor } from './MaskEditor.tsx'
 import { compositeMaskedResult } from './image-ops.ts'
-import { TemplateLibrary, TemplateLibraryButton } from './TemplateLibrary.tsx'
 import { ModelPicker, resolveModelChoice, type ModelPickerValue } from './ModelPicker.tsx'
 import type { ImageModelGroup } from './settings-scope.ts'
 import { CanvasFileBody, CanvasFileOverlay, fileKindLabel, fileKindOfAsset, fileSizeLabel } from './CanvasFilePreview.tsx'
@@ -465,7 +464,7 @@ function rasterizeSketch(strokes: CanvasSketchStroke[], boardWidth: number, boar
   return { dataUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height }
 }
 
-type ToolbarIconName = 'new' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'template' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled'
+type ToolbarIconName = 'new' | 'rename' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled'
 
 /** Lucide icons (stroke matches the DSH line style); one shared component so
  *  every dock/toolbar icon comes from the same well-drawn set. */
@@ -473,6 +472,7 @@ function ToolbarIcon({ name, size = 16 }: { name: ToolbarIconName; size?: number
   const common = { size, strokeWidth: 1.6, 'aria-hidden': true as const }
   switch (name) {
     case 'new': return <Plus {...common} />
+    case 'rename': return <PencilLine {...common} />
     case 'select': return <MousePointer2 {...common} />
     case 'pan': return <Hand {...common} />
     case 'image': return <ImageIcon {...common} />
@@ -486,7 +486,6 @@ function ToolbarIcon({ name, size = 16 }: { name: ToolbarIconName; size?: number
     case 'fit': return <Maximize {...common} />
     case 'minimap': return <MapIcon {...common} />
     case 'background': return <Wallpaper {...common} />
-    case 'template': return <BookOpen {...common} />
     case 'download': return <Download {...common} />
     case 'duplicate': return <Copy {...common} />
     case 'sparkle': return <Sparkles {...common} />
@@ -1137,6 +1136,132 @@ function IconButton(props: {
   ><ToolbarIcon name={props.name} size={props.size} /></button>
 }
 
+/**
+ * Canvas switcher: the dropdown owns project selection plus per-canvas
+ * favorite/delete actions. The top bar keeps only the switcher trigger, the
+ * new-canvas action and the rename action.
+ */
+function ProjectSwitcher(props: {
+  projects: ProjectSummary[]
+  currentId: string | null
+  currentTitle: string
+  disabled: boolean
+  onSelect: (id: string) => void
+  onToggleFavorite: (project: ProjectSummary) => void
+  onDelete: (id: string) => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const pendingTimer = useRef<number | null>(null)
+  const clearPending = useCallback((): void => {
+    if (pendingTimer.current !== null) {
+      window.clearTimeout(pendingTimer.current)
+      pendingTimer.current = null
+    }
+    setPendingDeleteId(null)
+  }, [])
+  useEffect(() => () => {
+    if (pendingTimer.current !== null) window.clearTimeout(pendingTimer.current)
+  }, [])
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent): void => {
+      if (wrapRef.current !== null && event.target instanceof Node && wrapRef.current.contains(event.target)) return
+      setOpen(false)
+      clearPending()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        clearPending()
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open, clearPending])
+  const favorites = props.projects.filter(project => project.favorite === true)
+  const others = props.projects.filter(project => project.favorite !== true)
+  const close = (): void => { setOpen(false); clearPending() }
+  const row = (project: ProjectSummary): React.JSX.Element => {
+    const favorite = project.favorite === true
+    const deleting = pendingDeleteId === project.id
+    const title = project.title.trim() === '' ? tt('canvas.untitled') : project.title
+    const favoriteLabel = favorite ? tt('canvas.unfavoriteCanvas') : tt('canvas.favoriteCanvas')
+    const deleteLabel = deleting ? tt('canvas.deleteCanvasConfirm') : tt('canvas.deleteCanvas')
+    return <div key={project.id} className={css.projectRow} data-current={project.id === props.currentId ? '' : undefined} data-confirm={deleting ? '' : undefined}>
+      <button
+        type="button"
+        role="menuitem"
+        className={css.projectRowMain}
+        aria-current={project.id === props.currentId ? 'true' : undefined}
+        title={title}
+        onClick={() => { props.onSelect(project.id); close() }}
+      >
+        <span className={css.projectRowTitle}>{title}</span>
+        {project.id === props.currentId ? <span className={css.projectRowActive}>●</span> : null}
+      </button>
+      <button
+        type="button"
+        className={css.projectRowAction}
+        data-active={favorite ? '' : undefined}
+        aria-label={favoriteLabel}
+        title={favoriteLabel}
+        onClick={() => { clearPending(); props.onToggleFavorite(project) }}
+      >
+        <ToolbarIcon name={favorite ? 'favoriteFilled' : 'favorite'} size={14} />
+      </button>
+      <button
+        type="button"
+        className={css.projectRowAction}
+        data-danger={deleting ? '' : undefined}
+        aria-label={deleteLabel}
+        title={deleteLabel}
+        onClick={() => {
+          if (deleting) {
+            close()
+            props.onDelete(project.id)
+            return
+          }
+          clearPending()
+          setPendingDeleteId(project.id)
+          pendingTimer.current = window.setTimeout(() => {
+            setPendingDeleteId(current => current === project.id ? null : current)
+            pendingTimer.current = null
+          }, 3000)
+        }}
+      >
+        <ToolbarIcon name={deleting ? 'trash' : 'deleteProject'} size={14} />
+      </button>
+    </div>
+  }
+  return <div ref={wrapRef} className={css.projectSwitcher}>
+    <button
+      type="button"
+      className={css.projectTrigger}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-label={tt('canvas.project')}
+      disabled={props.disabled}
+      onClick={() => { setOpen(previous => !previous); clearPending() }}
+    >
+      <span className={css.projectTriggerLabel}>{props.currentTitle}</span>
+      <ChevronDown size={14} strokeWidth={1.8} aria-hidden="true" />
+    </button>
+    {open ? <div className={css.projectMenu} role="menu" aria-label={tt('canvas.project')}>
+      {favorites.length > 0 ? <div className={css.projectGroupLabel}>{tt('canvas.favoriteProjects', { count: favorites.length })}</div> : null}
+      {favorites.map(row)}
+      {favorites.length > 0 && others.length > 0 ? <div className={css.projectDivider} aria-hidden="true" /> : null}
+      {others.length > 0 ? <div className={css.projectGroupLabel}>{tt('canvas.allProjects', { count: others.length })}</div> : null}
+      {others.map(row)}
+    </div> : null}
+  </div>
+}
+
 /** Styled dropdown standing in for a native <select> so the composer and the
  *  picker match the canvas visual language instead of the OS popup. The menu
  *  portals to <body>: ancestors styled with backdrop-filter (the composer's
@@ -1201,7 +1326,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     if (kind === 'image') { setImageMenu(screen); setBackgroundMenu(null) }
     else { setBackgroundMenu(screen); setImageMenu(null) }
   }, [])
-  const [libraryOpen, setLibraryOpen] = useState(false)
   const [pickerTab, setPickerTab] = useState<'upload' | 'history' | 'gallery' | 'generate'>('upload')
   /** Canvas file nodes: the hidden file input plus the skill catalog overlay. */
   const fileUploadRef = useRef<HTMLInputElement>(null)
@@ -1329,7 +1453,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   }, [])
   const imageFileRef = useRef<HTMLInputElement>(null)
   const [renamingTitle, setRenamingTitle] = useState(false)
-  const [confirmDeleteProject, setConfirmDeleteProject] = useState(false)
   const [saveState, setSaveState] = useState<'loading' | 'saved' | 'saving' | 'error'>('loading')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -3498,27 +3621,21 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)) }
   }, [api])
 
-  const currentProject = projects.find(project => project.id === document?.id)
-  const favoriteProjects = projects.filter(project => project.favorite === true)
-  const otherProjects = projects.filter(project => project.favorite !== true)
-  const currentFavorite = currentProject?.favorite === true
-
-  const toggleCurrentFavorite = useCallback(async (): Promise<void> => {
-    const current = documentRef.current
-    if (current === null) return
+  const toggleFavorite = useCallback(async (id: string, favorite: boolean): Promise<void> => {
     try {
-      setProjects(await api.canvasFavorite(current.id, !currentFavorite))
+      setProjects(await api.canvasFavorite(id, favorite))
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     }
-  }, [api, currentFavorite])
+  }, [api])
 
-  const removeCurrentProject = useCallback(async (): Promise<void> => {
-    const current = documentRef.current
-    if (current === null) return
+  const removeProject = useCallback(async (id: string): Promise<void> => {
     try {
-      const remaining = await api.canvasRemove(current.id)
-      setConfirmDeleteProject(false)
+      const remaining = await api.canvasRemove(id)
+      if (documentRef.current?.id !== id) {
+        setProjects(remaining)
+        return
+      }
       const nextId = remaining[0]?.id
       if (nextId === undefined) {
         const created = await api.canvasCreate(tt('canvas.untitled'))
@@ -3583,25 +3700,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     mutate(previous => ({ ...previous, background: 'lines', backgroundImage: undefined }))
     setBackgroundMenu(null)
   }, [mutate])
-
-  const applyTemplate = useCallback((prompt: string): void => {
-    const center = canvasCenter()
-    const config = createConfigNode(center)
-    const text = createTextNode()
-    const placed: CanvasNode = {
-      ...text,
-      x: Math.round(config.x - TEXT_NODE_SIZE.width - 80),
-      y: Math.round(config.y + (config.height - TEXT_NODE_SIZE.height) / 2),
-      metadata: { text: prompt, fontSize: 14 },
-    }
-    mutate(previous => ({
-      ...previous,
-      nodes: [...previous.nodes, placed, config],
-      connections: [...previous.connections, { id: newId('edge'), fromNodeId: placed.id, toNodeId: config.id }],
-    }))
-    setSelectedIds(new Set([config.id])); setSelectedConnectionId(null)
-    setSkillLibraryOpen(false)
-  }, [canvasCenter, createConfigNode, createTextNode, mutate])
 
   const gridSize = GRID_SIZE * (document?.viewport.k ?? 1)
   const gridOffsetX = (document?.viewport.x ?? 0) % gridSize
@@ -4192,28 +4290,18 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     return { left: x1, top: y1, width: x2 - x1, height: y2 - y1 }
   })()
 
-  return <section ref={rootRef} className={css.root} data-canvas-workspace="" data-template-gutter="">
-    <TemplateLibraryButton expanded={libraryOpen} onClick={() => setLibraryOpen(true)} />
+  return <section ref={rootRef} className={css.root} data-canvas-workspace="">
     <header className={css.topBar} data-canvas-no-zoom="">
-      <Select className={css.projectSelect} value={document?.id ?? ''} onChange={value => { void selectProject(value) }} aria-label={tt('canvas.project')}>
-        {favoriteProjects.length > 0 ? <optgroup label={tt('canvas.favoriteProjects', { count: favoriteProjects.length })}>
-          {favoriteProjects.map(project => <option key={project.id} value={project.id}>★ {project.title}</option>)}
-        </optgroup> : null}
-        {otherProjects.length > 0 ? <optgroup label={tt('canvas.allProjects', { count: otherProjects.length })}>
-          {otherProjects.map(project => <option key={project.id} value={project.id}>{project.title}</option>)}
-        </optgroup> : null}
-      </Select>
-      <IconButton name="new" label={tt('canvas.newCanvas')} onClick={() => { void newCanvas() }} />
-      <IconButton
-        name={currentFavorite ? 'favoriteFilled' : 'favorite'}
-        label={currentFavorite ? tt('canvas.unfavoriteCanvas') : tt('canvas.favoriteCanvas')}
-        active={currentFavorite}
-        disabled={document === null}
-        onClick={() => { void toggleCurrentFavorite() }}
+      <ProjectSwitcher
+        projects={projects}
+        currentId={document?.id ?? null}
+        currentTitle={document === null ? '' : (document.title.trim() === '' ? tt('canvas.untitled') : document.title)}
+        disabled={document === null || renamingTitle}
+        onSelect={id => { void selectProject(id) }}
+        onToggleFavorite={project => { void toggleFavorite(project.id, project.favorite !== true) }}
+        onDelete={id => { void removeProject(id) }}
       />
-      <IconButton name="deleteProject" label={confirmDeleteProject ? tt('canvas.deleteCanvasConfirm') : tt('canvas.deleteCanvas')} active={confirmDeleteProject} disabled={document === null} onClick={() => {
-        if (confirmDeleteProject) { void removeCurrentProject() } else { setConfirmDeleteProject(true); window.setTimeout(() => setConfirmDeleteProject(false), 3000) }
-      }} />
+      <IconButton name="new" label={tt('canvas.newCanvas')} onClick={() => { void newCanvas() }} />
       {renamingTitle && document !== null
         ? <input
             className={css.titleInput}
@@ -4224,7 +4312,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             onBlur={() => setRenamingTitle(false)}
             onKeyDown={event => { if (event.key === 'Enter' || event.key === 'Escape') setRenamingTitle(false) }}
           />
-        : <button type="button" className={css.titleButton} onDoubleClick={() => setRenamingTitle(true)} title={tt('canvas.renameHint')}>{document?.title ?? ''}</button>}
+        : <IconButton name="rename" label={tt('canvas.rename')} disabled={document === null} onClick={() => { setRenamingTitle(true) }} />}
       <span className={css.topBarSpacer} />
       <span className={css.saveState} data-state={saveState}>{saveState === 'saving' ? tt('canvas.saving') : saveState === 'saved' ? tt('canvas.saved') : saveState === 'error' ? tt('canvas.saveFailed') : tt('canvas.loading')}</span>
     </header>
@@ -4323,9 +4411,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         </div>
         <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.addConfigNode')}>
           <IconButton name="sparkle" size={18} label={tt('canvas.addConfigNode')} onClick={() => placeNewNode(createConfigNode())} />
-        </div>
-        <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.templateLibrary')}>
-          <IconButton name="template" size={18} label={tt('canvas.templateLibrary')} active={libraryOpen} onClick={() => setLibraryOpen(previous => !previous)} />
         </div>
         <div className={css.dockItem} data-dock-item="" data-label={tt('canvas.skills.libraryButton')}>
           <IconButton
@@ -4543,7 +4628,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       title={filePreviewNode.node.title}
       onClose={() => setFilePreviewNodeId(null)}
     /> : null}
-    {libraryOpen ? <TemplateLibrary api={api} anchor={rootRef.current} onClose={() => setLibraryOpen(false)} onUse={prompt => { applyTemplate(prompt); setLibraryOpen(false) }} /> : null}
     {skillLibraryOpen ? <SkillLibraryDialog
       library={skillLibrary}
       loading={libraryLoading}
