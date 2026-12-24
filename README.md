@@ -28,15 +28,15 @@
 
 ### 无限画布 · 节点式生成
 
-![无限画布工作台：图片节点、参考图连线与生成配置节点](docs/screenshots/canvas.webp)
+![无限画布工作台：图片节点、参考图连线与生成配置节点](https://raw.githubusercontent.com/Wizard-Aox/dsh-infinite-canvas/main/docs/screenshots/canvas.webp)
 
 ### 图片管理 · 素材库 / 上传图片 / 历史生成
 
-![图片管理窗口：嵌套文件夹树、缩略图网格与卡片快捷操作](docs/screenshots/image-manager.webp)
+![图片管理窗口：嵌套文件夹树、缩略图网格与卡片快捷操作](https://raw.githubusercontent.com/Wizard-Aox/dsh-infinite-canvas/main/docs/screenshots/image-manager.webp)
 
 | 右键快捷菜单 · 重命名 / 查看图片 / 移动 / 删除 | 大图预览 · 滚轮缩放、放大拖动、提示词记录 |
 | :---: | :---: |
-| ![图片右键菜单](docs/screenshots/context-menu.webp) | ![大图预览与缩放控制](docs/screenshots/preview.webp) |
+| ![图片右键菜单](https://raw.githubusercontent.com/Wizard-Aox/dsh-infinite-canvas/main/docs/screenshots/context-menu.webp) | ![大图预览与缩放控制](https://raw.githubusercontent.com/Wizard-Aox/dsh-infinite-canvas/main/docs/screenshots/preview.webp) |
 
 ---
 
@@ -99,7 +99,7 @@ dsh plugin --profile web add dsh-infinite-canvas-xaihi
 
 ### 从 GitHub Release 或本地源码安装
 
-下载 [v0.2.1 Release](https://github.com/Wizard-Aox/dsh-infinite-canvas/releases/tag/v0.2.1) 中的 tarball，或克隆本仓库后构建：
+下载 [v0.2.2 Release](https://github.com/Wizard-Aox/dsh-infinite-canvas/releases/tag/v0.2.2) 中的 tarball，或克隆本仓库后构建：
 
 ```powershell
 git clone https://github.com/Wizard-Aox/dsh-infinite-canvas.git

@@ -1,6 +1,6 @@
 {
   "name": "dsh-infinite-canvas-xaihi",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Community-modified, canvas-first slim fork of dsh-imagegen for DeepSeek Harness: infinite canvas, node-based generation, references and image management.",
   "keywords": [
     "dsh-plugin",
