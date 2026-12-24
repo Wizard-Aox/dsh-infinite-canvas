@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Check, ChevronDown, ChevronRight, Eye, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
+  ChevronDown, ChevronRight, Eye, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
   Pencil, Trash2, Upload, X,
 } from 'lucide-react'
 import type { ImageGenApi } from './api.ts'
@@ -771,7 +771,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         }
       }}
     >
-      <span className={css.pickerCardMark} aria-hidden="true">{isSelected ? <Check size={12} strokeWidth={3} /> : null}</span>
+      <span className={css.pickerCardMark} aria-hidden="true">{isSelected ? <span className={css.pickerCardMarkDot} /> : null}</span>
       <div className={css.pickerCardQuick}>
         <button
           type="button"
