@@ -1180,52 +1180,6 @@
   overflow: auto;
 }
 
-/* Remembered draft shown on the config node itself. */
-.configMemory {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  flex: none;
-  margin: 0 0 8px;
-  padding: 5px 7px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
-  font-size: 10.5px;
-  line-height: 1.4;
-}
-
-.configMemoryRow {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  min-width: 0;
-}
-
-.configMemoryLabel {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.configMemoryValue {
-  min-width: 0;
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  color: var(--dsw-alias-label-secondary);
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-
-.configMemoryValue[data-empty] {
-  color: var(--dsw-alias-label-tertiary);
-  opacity: 0.75;
-  font-style: italic;
-}
-
 /* Ordered input-image badge, visible only while a config node is open. */
 .referenceOrderBadge {
   position: absolute;

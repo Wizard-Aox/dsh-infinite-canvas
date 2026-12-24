@@ -3226,8 +3226,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const texts = upstream
       .filter(node => node.type === 'text' && nodeMetadata(node).annotation === undefined && (nodeMetadata(node).text ?? '').trim() !== '')
       .map(node => nodeMetadata(node).text!.trim())
-    const rememberedPrompt = isConfigTarget && typeof metadata.prompt === 'string' ? metadata.prompt : ''
-    setComposerPrompt(rememberedPrompt.trim() !== '' ? rememberedPrompt : texts.join('\n'))
+    // A saved draft is restored exactly as it was left — including an
+    // intentionally emptied prompt. Only a never-edited config node falls back
+    // to the connected text nodes.
+    const hasRememberedPrompt = isConfigTarget && typeof metadata.prompt === 'string'
+    setComposerPrompt(hasRememberedPrompt ? metadata.prompt as string : texts.join('\n'))
     if (isConfigTarget) {
       setComposerSize(typeof metadata.size === 'string' && ['auto', '1:1', '3:4', '16:9', '9:16'].includes(metadata.size) ? metadata.size : 'auto')
       setComposerQuality(typeof metadata.quality === 'string' && ['auto', '1k', '2k', '4k'].includes(metadata.quality) ? metadata.quality : 'auto')
@@ -3827,11 +3830,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const draftRect = annotationDraft !== null && annotationDraft.nodeId === node.id ? annotationDraft.rect : null
     const referenceOrder = referenceOrderByNodeId.get(node.id)
     const storedPromptText = typeof metadata.prompt === 'string' ? metadata.prompt.trim() : ''
-    const configModelName = isConfig
-      ? (typeof metadata.model === 'string' && metadata.model.trim() !== ''
-          ? metadata.model.trim()
-          : resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: '' }, defaultChannelId).model)
-      : ''
     const boxStyle = (rect: CanvasRect): CSSProperties => ({
       left: `${rect.x * 100}%`,
       top: `${rect.y * 100}%`,
@@ -3917,20 +3915,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       </div> : null}
       {isConfig ? <div className={css.configLinks} data-config-links={node.id}>
         <span className={css.composerChip}>{tt('canvas.composerLinked', { count: (document?.connections ?? []).filter(connection => connection.toNodeId === node.id).length })}</span>
-      </div> : null}
-      {isConfig ? <div className={css.configMemory} data-config-memory={node.id}>
-        <div className={css.configMemoryRow}>
-          <span className={css.configMemoryLabel}>{tt('canvas.lastPrompt')}</span>
-          <span className={css.configMemoryValue} data-empty={storedPromptText === '' ? '' : undefined} title={storedPromptText === '' ? undefined : metadata.prompt}>
-            {storedPromptText === '' ? tt('canvas.configNoPrompt') : metadata.prompt}
-          </span>
-        </div>
-        <div className={css.configMemoryRow}>
-          <span className={css.configMemoryLabel}>{tt('canvas.lastModel')}</span>
-          <span className={css.configMemoryValue} data-empty={configModelName === '' ? '' : undefined} title={configModelName === '' ? undefined : configModelName}>
-            {configModelName === '' ? tt('canvas.configNoModel') : configModelName}
-          </span>
-        </div>
       </div> : null}
       {isConfig
         ? <p className={css.configHint}>{tt('canvas.configHint')}</p>
