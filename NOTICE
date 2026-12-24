@@ -3,6 +3,10 @@ dsh-infinite-canvas
 
 Community modified fork (魔改分支) of dsh-imagegen.
 
+Published npm package: dsh-infinite-canvas-xaihi (the unscoped name
+dsh-infinite-canvas was already taken by an unrelated project).
+GitHub repository: https://github.com/Wizard-Aox/dsh-infinite-canvas
+
 Upstream project: dickpy/dsh-imagegen
 Upstream repository: https://github.com/dickpy/dsh-imagegen
 Upstream version: v1.27.2 (commit 90a2fce)

@@ -17,7 +17,7 @@ import type { UserConfig } from 'tsdown'
 import { transform } from 'lightningcss'
 
 /** Plugin id (package name) stamped into the __ModuleLoader__.load handoff. */
-const ID = 'dsh-infinite-canvas'
+const ID = 'dsh-infinite-canvas-xaihi'
 
 /**
  * The module specifiers the web shell shares into the frozen module table

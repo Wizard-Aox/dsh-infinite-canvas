@@ -7,6 +7,9 @@
 
 当前版本：`0.2.0`。
 
+GitHub 仓库：[`Wizard-Aox/dsh-infinite-canvas`](https://github.com/Wizard-Aox/dsh-infinite-canvas)  
+npm 包：[`dsh-infinite-canvas-xaihi`](https://www.npmjs.com/package/dsh-infinite-canvas-xaihi)（npm 上的 `dsh-infinite-canvas` 已被另一个无关项目占用）
+
 ## 核心功能
 
 ### 无限画布
@@ -71,7 +74,13 @@
 
 ## 安装
 
-将本目录（含构建产物 `lib/`）作为本地 bundle 安装到 DSH profile，或使用打包后的 tarball。安装前确保原 `@dickpy/dsh-imagegen` 已停用。
+从 npm 安装到 DSH profile：
+
+```powershell
+dsh plugin --profile web add dsh-infinite-canvas-xaihi
+```
+
+也可以将本目录（含构建产物 `lib/`）作为本地 bundle 安装，或使用 GitHub Release 中的 tarball。安装前确保原 `@dickpy/dsh-imagegen` 已停用。
 
 ## 开发
 
