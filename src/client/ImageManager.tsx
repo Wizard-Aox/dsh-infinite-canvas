@@ -11,7 +11,7 @@
  * The modal keeps the original picker visual language while adding folder
  * management and per-image operations.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Check, ChevronDown, ChevronRight, Eye, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
@@ -156,6 +156,9 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<DeleteConfirm | null>(null)
   const [previewItem, setPreviewItem] = useState<ManagerImage | null>(null)
+  const [previewView, setPreviewView] = useState<{ scale: number; x: number; y: number }>({ scale: 1, x: 0, y: 0 })
+  const previewStageRef = useRef<HTMLDivElement | null>(null)
+  const previewDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null)
   const [contextMenu, setContextMenu] = useState<{ item: ManagerImage; x: number; y: number } | null>(null)
 
   const folders = galleryContents.folders
@@ -197,6 +200,72 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     window.addEventListener('keydown', onKeyDown, true)
     return () => { window.removeEventListener('keydown', onKeyDown, true) }
   }, [confirmDialog, moveDialog, previewItem, contextMenu, busy])
+
+  useEffect(() => {
+    setPreviewView({ scale: 1, x: 0, y: 0 })
+    previewDragRef.current = null
+  }, [previewItem?.key])
+
+  const zoomPreviewBy = (factor: number): void => {
+    setPreviewView(previous => {
+      const scale = Math.min(8, Math.max(0.5, previous.scale * factor))
+      if (scale === previous.scale) return previous
+      const ratio = scale / previous.scale
+      return { scale, x: previous.x * ratio, y: previous.y * ratio }
+    })
+  }
+
+  /** Wheel zoom keeps the pixel under the pointer anchored in place. */
+  const handlePreviewWheel = (event: ReactWheelEvent<HTMLDivElement>): void => {
+    event.preventDefault()
+    event.stopPropagation()
+    const stage = previewStageRef.current
+    if (stage === null) return
+    const rect = stage.getBoundingClientRect()
+    const pointX = event.clientX - (rect.left + rect.width / 2)
+    const pointY = event.clientY - (rect.top + rect.height / 2)
+    const factor = Math.exp(-event.deltaY * 0.0015)
+    setPreviewView(previous => {
+      const scale = Math.min(8, Math.max(0.5, previous.scale * factor))
+      if (scale === previous.scale) return previous
+      const ratio = scale / previous.scale
+      return {
+        scale,
+        x: pointX - (pointX - previous.x) * ratio,
+        y: pointY - (pointY - previous.y) * ratio,
+      }
+    })
+  }
+
+  const beginPreviewDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0 || previewView.scale <= 1) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    previewDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: previewView.x,
+      originY: previewView.y,
+    }
+  }
+
+  const movePreviewDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = previewDragRef.current
+    if (drag === null || drag.pointerId !== event.pointerId) return
+    setPreviewView(previous => ({
+      ...previous,
+      x: drag.originX + (event.clientX - drag.startX),
+      y: drag.originY + (event.clientY - drag.startY),
+    }))
+  }
+
+  const endPreviewDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (previewDragRef.current?.pointerId !== event.pointerId) return
+    previewDragRef.current = null
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId) === true) event.currentTarget.releasePointerCapture(event.pointerId)
+  }
 
   const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder] as const)), [folders])
   const foldersByParent = useMemo(() => {
@@ -897,10 +966,30 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
       <div className={css.imageManagerPreviewPanel} onPointerDown={event => { event.stopPropagation() }}>
         <header className={css.imageManagerPreviewHeader}>
           <strong title={previewItem.prompt}>{previewItem.prompt}</strong>
+          <div className={css.imageManagerPreviewTools}>
+            <span className={css.imageManagerPreviewZoomHint}>{tt('canvas.imageManager.zoomHint')}</span>
+            <button type="button" aria-label={tt('canvas.imageManager.zoomOut')} title={tt('canvas.imageManager.zoomOut')} onClick={() => { zoomPreviewBy(1 / 1.2) }}>−</button>
+            <button type="button" className={css.imageManagerPreviewZoomValue} title={tt('canvas.imageManager.zoomReset')} aria-label={tt('canvas.imageManager.zoomReset')} onClick={() => { setPreviewView({ scale: 1, x: 0, y: 0 }) }}>{Math.round(previewView.scale * 100)}%</button>
+            <button type="button" aria-label={tt('canvas.imageManager.zoomIn')} title={tt('canvas.imageManager.zoomIn')} onClick={() => { zoomPreviewBy(1.2) }}>+</button>
+          </div>
           <button type="button" aria-label={tt('canvas.close')} title={tt('canvas.close')} onClick={() => { setPreviewItem(null) }}><X size={15} /></button>
         </header>
-        <div className={css.imageManagerPreviewStage}>
-          <img src={previewItem.url} alt={previewItem.prompt} draggable={false} />
+        <div
+          ref={previewStageRef}
+          className={css.imageManagerPreviewStage}
+          data-zoomed={previewView.scale > 1 ? '' : undefined}
+          onWheel={handlePreviewWheel}
+          onPointerDown={beginPreviewDrag}
+          onPointerMove={movePreviewDrag}
+          onPointerUp={endPreviewDrag}
+          onPointerCancel={endPreviewDrag}
+        >
+          <img
+            src={previewItem.url}
+            alt={previewItem.prompt}
+            draggable={false}
+            style={{ transform: `translate(${previewView.x}px, ${previewView.y}px) scale(${previewView.scale})` }}
+          />
         </div>
         <footer className={css.imageManagerPreviewFooter}>
           <div className={css.imageManagerPreviewMeta}>{previewItem.meta}</div>
