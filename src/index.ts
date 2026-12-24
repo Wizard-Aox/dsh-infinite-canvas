@@ -29,7 +29,6 @@ import { IMAGEGEN_SETTINGS_NAMESPACE, isChannelProtocolPreference, isSubscriptio
 import { makeRoutes, type SettingsSeam } from './routes.ts'
 import type { RemoteAccessConnection } from './remote-access.ts'
 import { SubscriptionManager } from './subscription/manager.ts'
-import { setStorageSyncHandler, putObject, type StorageSyncConfig } from './storage-sync.ts'
 import { tierOfExternalSkill } from './skills-catalog.ts'
 
 /**
@@ -345,7 +344,6 @@ export { registerAgentImageTools, resolveAgentImageModel } from './agent-image-t
 export { CanvasPresence } from './canvas-presence.ts'
 export { latestSessionImage, registerEditImageCommand } from './edit-image-command.ts'
 export { appendGallery, clearGallery, listGallery, readGalleryImage, removeGallery, updateGalleryTags } from './gallery-store.ts'
-export { putObject, setStorageSyncHandler, testStorage, type StorageSyncConfig } from './storage-sync.ts'
 export { PptProgressMonitor, pptActivity } from './ppt-progress.ts'
 export { runDeckPipeline, type DeckPipelineDeps, type DeckPipelineResult } from './ppt-deck-pipeline.ts'
 export { acceptDeck, inspectDeck, type DeckAcceptance, type DeckInspection, type DeckRejection } from './ppt-deck-check.ts'
@@ -660,7 +658,16 @@ export interface EffectiveConfig {
   promptModel: string
   /** Channel chosen for the chat model; empty means automatic reuse. */
   promptChannelId: string
-  storage: StorageSyncConfig & { enabled: boolean; syncGallery: boolean; syncHistory: boolean }
+  storage: {
+    enabled: boolean
+    endpoint: string
+    region: string
+    accessKey: string
+    secretKey: string
+    prefix: string
+    syncGallery: boolean
+    syncHistory: boolean
+  }
   /** Budget for downloading one result image, in milliseconds (10 s – 10 min). */
   downloadTimeoutMs: number
   /** Whether the studio claims the whole left column while it is open. */
@@ -865,21 +872,6 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
     const value = resolve()
     return { channels: value.channels, defaultChannelId: value.defaultChannelId, downloadTimeoutMs: value.downloadTimeoutMs }
   }
-
-  // Object-storage sync: the image stores announce every file they write; the
-  // handler resolves the live settings and uploads when enabled. Fire and
-  // forget — a sync failure never blocks the save path.
-  setStorageSyncHandler((kind, filePath) => {
-    const storage = resolve().storage
-    if (!storage.enabled || !storage.endpoint.trim() || storage.secretKey.trim() === '') return
-    if (kind === 'gallery' && !storage.syncGallery) return
-    if (kind === 'history' && !storage.syncHistory) return
-    const key = `${storage.prefix}/${kind === 'gallery' ? 'gallery' : 'images'}/${path.basename(filePath)}`
-    const data = readFileSync(filePath)
-    void putObject(storage, key, data, mimeOfPath(filePath)).catch(() => {
-      // Best-effort sync: surfaced through the settings test, never fatal here.
-    })
-  })
 
   // Browser endpoints and Agent tools share the exact same serial queue. This
   // keeps image persistence, cancellation, and retries coherent across both
@@ -1274,5 +1266,4 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
   // no settings service, whose installSettingsSection never fires its hooks).
   sync()
 
-  return () => { setStorageSyncHandler(undefined) }
 }

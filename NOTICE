@@ -1,0 +1,44 @@
+dsh-infinite-canvas
+===================
+
+Community modified fork (魔改分支) of dsh-imagegen.
+
+Upstream project: dickpy/dsh-imagegen
+Upstream repository: https://github.com/dickpy/dsh-imagegen
+Upstream version: v1.27.2 (commit 90a2fce)
+Upstream license: Apache License 2.0
+
+This project is NOT the official upstream release and is not endorsed by or
+affiliated with the upstream author. It is a community fork that keeps the
+infinite canvas as its single core surface and deliberately removes unrelated
+upstream features.
+
+Summary of modifications since the upstream snapshot:
+
+- Canvas-first product design: only the infinite canvas panel and its settings
+  page are registered as the main user surfaces.
+- Removed upstream Studio, standalone results/history pages, template library,
+  prompt-reverse/e-commerce views, and other non-canvas UI surfaces.
+- Removed the template subsystem (background sync timer, template routes,
+  template favorites, client template APIs and ~4MB bundled prompt snapshots).
+- Removed upstream Agent image tools / edits / system-prompt registration from
+  the active plugin surfaces to avoid clashing with a separately installed
+  image-generation plugin.
+- Removed unused legacy host routes and modules for conversation/agent images,
+  image sharing, object-storage probing, self-update checks, diagnostics
+  readback, client boot reporting, task cancel/retry, and background
+  object-storage sync hooks.
+- Reworked image management for the canvas: nested folder tree, batch/single
+  move and delete, inline image rename, temporary upload area, "save a copy"
+  from generation history to library, expandable move destination tree with
+  explicit confirm, enlarged image viewer with double-click/context menu and
+  wheel zoom, lazy downscaled card thumbnails, and add-to-canvas from every tab.
+- Added the image-node "Generate from this image" sparkle action that creates
+  and connects a generation-config node to the right of the image.
+- Kept the legacy wire prefix `/api/dsh-imagegen/*` and the default data
+  directory `~/.dsh/dsh-imagegen/` for compatibility with existing canvases,
+  galleries, histories and uploads. Do not enable the original plugin and this
+  fork at the same time.
+
+The full Apache License 2.0 text is in LICENSE. Third-party notices are in
+THIRD_PARTY_NOTICES.md.

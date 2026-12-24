@@ -1205,7 +1205,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         className={css.imageManagerContextMenu}
         style={{
           left: Math.max(8, Math.min(contextMenu.x, (globalThis.innerWidth || 1024) - 196)),
-          top: Math.max(8, Math.min(contextMenu.y, (globalThis.innerHeight || 768) - 132)),
+          top: Math.max(8, Math.min(contextMenu.y, (globalThis.innerHeight || 768) - 168)),
         }}
         role="menu"
         aria-label={tt('canvas.imageManager.imageActions')}

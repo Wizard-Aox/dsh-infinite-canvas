@@ -13,7 +13,6 @@ import { pickImageMetadata } from './image-metadata.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { GALLERY_FOLDER_NAME_LIMIT, GALLERY_IMAGE_TITLE_LIMIT, type GalleryContents, type GalleryFolder, type GalleryFolderAction, type GalleryFolderResult, type GalleryImageRef, type GalleryImagesAction, type GalleryPlacement, type GenerateMode, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
-import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
 function galleryDir(): string { return path.join(imageDataRoot(), 'gallery') }
@@ -428,7 +427,6 @@ export async function appendGallery(input: HistoryEntryInput, placement?: Galler
       await removeImageFiles(storedImages)
       throw error
     }
-    for (const image of storedImages) notifyImageSaved('gallery', path.join(imagesDir(), image.file))
     return { entries: index.entries.map(toWire), added: true }
   })
 }

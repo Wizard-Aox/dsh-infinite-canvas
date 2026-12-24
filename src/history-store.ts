@@ -14,7 +14,6 @@ import { randomUUID } from 'node:crypto'
 import { pickImageMetadata } from './image-metadata.ts'
 import path from 'node:path'
 import { HISTORY_CATEGORY_MAX_DEPTH, type GalleryImageRef, type GenerateMode, type HistoryCategory, type HistoryEntry, type HistoryEntryInput } from './protocol.ts'
-import { notifyImageSaved } from './storage-sync.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
 function imagesDir(root: string): string { return path.join(root, 'images') }
@@ -507,7 +506,6 @@ export async function appendHistory(input: HistoryEntryInput): Promise<HistoryEn
       for (const file of writtenFiles) await fs.rm(file, { force: true }).catch(() => {})
       throw error
     }
-    for (const image of storedImages) notifyImageSaved('history', path.join(imagesDir(root), image.file))
     return merged.map(toWire)
   })
 }
