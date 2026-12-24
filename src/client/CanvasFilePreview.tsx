@@ -498,9 +498,11 @@ export function CanvasFileOverlay(props: {
   asset: CanvasAssetRef
   fileKind: CanvasFileKind
   title: string
+  /** Prompt used to generate this image, shown as a persistent record. */
+  prompt?: string
   onClose: () => void
 }): React.JSX.Element {
-  const { api, asset, fileKind, title, onClose } = props
+  const { api, asset, fileKind, title, prompt, onClose } = props
   const media = directMediaOf(asset.mime)
   const { preview, loading, error, reload } = useFilePreview(api, asset, media === undefined)
   const [copied, setCopied] = useState(false)
@@ -606,6 +608,10 @@ export function CanvasFileOverlay(props: {
             />}
         {preview !== undefined ? <PreviewNotice preview={preview} /> : null}
       </div>
+      {prompt !== undefined && prompt.trim() !== '' ? <div className={css.fileOverlayPrompt} data-preview-prompt="">
+        <span className={css.fileOverlayPromptLabel}>{tt('canvas.generatedPrompt')}</span>
+        <p className={css.fileOverlayPromptText}>{prompt}</p>
+      </div> : null}
     </div>
   </div>
 }

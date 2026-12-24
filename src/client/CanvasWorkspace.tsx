@@ -15,7 +15,7 @@ import {
 import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument, CanvasFileKind, CanvasLayerInfo, CanvasLayerPlanItem, CanvasNode, CanvasRect, CanvasSkillConfigApplyResult, CanvasSkillConfigField, CanvasSkillConfigSaveResult, CanvasSkillConfigStep, CanvasSkillConfigView, CanvasSkillDescriptor, CanvasSkillLibrary, CanvasSkillOutput, CanvasSkillRunRequest, CanvasSkillTask, CanvasSketchStroke, GenerateRequest, GenerationTask, HistoryEntry } from '../protocol.ts'
 import type { ImageGenApi } from './api.ts'
 import { EDIT_REFERENCE_LIMIT, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
-import { errorMessage, tt } from './helpers.ts'
+import { activeImageGenLanguage, errorMessage, tt } from './helpers.ts'
 import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, containRect, cropRaster, drawAnnotation, loadRaster, rectBetween, transparencyRatio } from './image-ops.ts'
 import { PosterEditor } from './PosterEditor.tsx'
 import { MaskEditor } from './MaskEditor.tsx'
@@ -77,6 +77,23 @@ function readMinimapOpen(): boolean {
   } catch {
     return true
   }
+}
+
+/** Chinese numerals for the ordered reference badges (图一、图二…). */
+function chineseNumeral(value: number): string {
+  const digits = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+  if (!Number.isFinite(value) || value <= 0 || value >= 100) return String(value)
+  if (value < 10) return digits[value] ?? String(value)
+  if (value === 10) return '十'
+  if (value < 20) return `十${digits[value - 10] ?? ''}`
+  const tens = Math.floor(value / 10)
+  const ones = value % 10
+  return `${digits[tens] ?? ''}十${ones === 0 ? '' : (digits[ones] ?? '')}`
+}
+
+/** Localized reference-order label: 图一/图二 for zh, digits elsewhere. */
+function referenceOrderLabel(index: number): string {
+  return tt('canvas.referenceOrder', { index: activeImageGenLanguage() === 'zh' ? chineseNumeral(index) : index })
 }
 
 interface CanvasWorkspaceProps {
@@ -2744,6 +2761,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       const count = Math.min(4, Math.max(1, Math.round(composerCount)))
       const baseAsset = referenceImages[0] !== undefined ? usableAsset(referenceImages[0]!) : undefined
       const finalPrompt = annotationPlan === undefined ? prompt : `${prompt}\n\n${annotationPlan.prompt}`
+      const chosenChannelId = composerChoice.channelId === '' ? undefined : composerChoice.channelId
       let image: string | undefined
       let images: string[] | undefined
       let refName: string | undefined
@@ -2764,7 +2782,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       const footprint = nodeSizeFromRatio(composerSize, IMAGE_NODE_SIZE)
       const request: GenerateRequest = {
         mode: image === undefined ? 'text' : 'edit', model, prompt: finalPrompt, size: composerSize, quality: composerQuality, n: count, detail: '',
-        ...(composerChoice.channelId === '' ? {} : { channelId: composerChoice.channelId }),
+        ...(chosenChannelId === undefined ? {} : { channelId: chosenChannelId }),
         ...(image === undefined ? {} : { image, refName }),
         ...(images === undefined ? {} : { images }),
         ...(maskAsset === undefined ? {} : { mask: await assetToDataUrl(maskAsset) }),
@@ -2783,6 +2801,23 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         const nodes = [...previous.nodes]
         const connections = [...previous.connections]
         const anchor = target !== null ? previous.nodes.find(node => node.id === target.id) : undefined
+        if (target?.type === 'config' && anchor !== undefined) {
+          // The config node is the persistent generation draft: remember the
+          // last submitted prompt and the settings that produced the result.
+          // Generated image nodes keep their own copy below as provenance.
+          const configIndex = nodes.findIndex(node => node.id === anchor.id)
+          if (configIndex >= 0) {
+            const configNode = nodes[configIndex]!
+            nodes[configIndex] = {
+              ...configNode,
+              metadata: {
+                ...nodeMetadata(configNode),
+                prompt, model, channelId: chosenChannelId,
+                size: composerSize, quality: composerQuality, count,
+              },
+            }
+          }
+        }
         const originX = anchor !== undefined ? anchor.x + anchor.width + 80 : Math.round(canvasCenter().x - footprint.width / 2)
         const originY = anchor !== undefined ? anchor.y : Math.round(canvasCenter().y - footprint.height / 2)
         for (let index = 0; index < count; index += 1) {
@@ -2796,15 +2831,18 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
               ...(anchor !== undefined ? { sourceNodeId: anchor.id } : {}),
               ...(annotationPlan === undefined ? {} : { annotationEdit: { sourceNodeId: annotationPlan.sourceNodeId, boxes: annotationPlan.boxes } }),
               ...(maskAsset === undefined || referenceImages[0] === undefined ? {} : { maskEdit: { sourceNodeId: referenceImages[0].id, mask: maskAsset } }),
-              prompt: finalPrompt, model,
-              ...(composerChoice.channelId === '' ? {} : { channelId: composerChoice.channelId }),
+              prompt: finalPrompt, model, size: composerSize, quality: composerQuality,
+              ...(chosenChannelId === undefined ? {} : { channelId: chosenChannelId }),
             },
           })
           if (anchor !== undefined) connections.push({ id: newId('edge'), fromNodeId: anchor.id, toNodeId: id })
         }
         return { ...previous, nodes, connections }
       })
-      setComposerPrompt('')
+      // Keep the prompt visible after a config-node run: it doubles as the
+      // remembered last-used prompt for that node, and the generated images
+      // below retain the exact full prompt as provenance.
+      setComposerPrompt(target?.type === 'config' ? prompt : '')
       setError(null)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
@@ -2957,6 +2995,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           const ordered = previous.nodes.filter(node => node.type === 'image' && nodeMetadata(node).taskId === task.id && nodeMetadata(node).status === 'generating')
           if (ordered.length === 0) return previous
           const last = ordered[ordered.length - 1]!
+          const provenance = nodeMetadata(last)
           const nodes = previous.nodes.map(node => {
             const index = ordered.indexOf(node)
             if (index < 0) return node
@@ -2974,7 +3013,14 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
               id, type: 'image', title: tt('canvas.imageNode'),
               x: Math.round(last.x), y: Math.round(last.y + (ordered.length + offset) * (last.height + 48)),
               width: last.width, height: last.height,
-              metadata: { status: 'success', asset, taskId: task.id, ...(sourceId === undefined ? {} : { sourceNodeId: sourceId }) },
+              metadata: {
+                status: 'success', asset, taskId: task.id, ...(sourceId === undefined ? {} : { sourceNodeId: sourceId }),
+                ...(provenance.prompt === undefined ? {} : { prompt: provenance.prompt }),
+                ...(provenance.model === undefined ? {} : { model: provenance.model }),
+                ...(provenance.channelId === undefined ? {} : { channelId: provenance.channelId }),
+                ...(provenance.size === undefined ? {} : { size: provenance.size }),
+                ...(provenance.quality === undefined ? {} : { quality: provenance.quality }),
+              },
             })
             if (sourceId !== undefined) connections.push({ id: newId('edge'), fromNodeId: sourceId, toNodeId: id })
           })
@@ -3136,6 +3182,19 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     () => composerTarget === null || document === null ? [] : [...(composerTarget.type === 'image' && nodeMetadata(composerTarget).editMask !== undefined ? [composerTarget] : []), ...upstreamNodes(document, composerTarget.id)],
     [composerTarget, document, upstreamNodes],
   )
+  /** Reference-image order for the selected config node: the same order the
+   *  generation request uses (connection order, usable images only). */
+  const referenceOrderByNodeId = useMemo(() => {
+    const order = new Map<string, number>()
+    if (composerTarget === null || composerTarget.type !== 'config') return order
+    let index = 0
+    for (const node of composerInputs) {
+      if (node.type !== 'image' || usableAsset(node) === undefined) continue
+      index += 1
+      order.set(node.id, index)
+    }
+    return order
+  }, [composerInputs, composerTarget])
   const composerReferenceCount = composerInputs.filter(node => node.type === 'image' && usableAsset(node) !== undefined).length
   const composerTextCount = composerInputs.filter(node => node.type === 'text' && (nodeMetadata(node).text ?? '').trim() !== '').length
   // Prompt cards hanging off the upstream images count as prompt input too, so
@@ -3149,12 +3208,17 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       .filter(text => text !== ''), [composerInputs, composerTarget, document])
   const composerVisible = composerTarget !== null
 
-  // Prefill the prompt from connected text nodes whenever the target changes.
+  // Restore the persistent draft from a config node whenever the target
+  // changes. Older config nodes without saved memory fall back to the previous
+  // behaviour: prefill from connected text nodes and adopt an upstream image's
+  // model. Typing and picker changes write back to the config node below.
   useEffect(() => {
     const targetId = composerTarget?.id ?? null
     if (targetId === composerTargetRef.current) return
     composerTargetRef.current = targetId
     if (composerTarget === null) return
+    const metadata = nodeMetadata(composerTarget)
+    const isConfigTarget = composerTarget.type === 'config'
     const upstream = (document?.connections ?? [])
       .filter(connection => connection.toNodeId === composerTarget.id)
       .map(connection => document?.nodes.find(node => node.id === connection.fromNodeId))
@@ -3162,18 +3226,49 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const texts = upstream
       .filter(node => node.type === 'text' && nodeMetadata(node).annotation === undefined && (nodeMetadata(node).text ?? '').trim() !== '')
       .map(node => nodeMetadata(node).text!.trim())
-    setComposerPrompt(texts.join('\n'))
+    const rememberedPrompt = isConfigTarget && typeof metadata.prompt === 'string' ? metadata.prompt : ''
+    setComposerPrompt(rememberedPrompt.trim() !== '' ? rememberedPrompt : texts.join('\n'))
+    if (isConfigTarget) {
+      setComposerSize(typeof metadata.size === 'string' && ['auto', '1:1', '3:4', '16:9', '9:16'].includes(metadata.size) ? metadata.size : 'auto')
+      setComposerQuality(typeof metadata.quality === 'string' && ['auto', '1k', '2k', '4k'].includes(metadata.quality) ? metadata.quality : 'auto')
+      setComposerCount(typeof metadata.count === 'number' && Number.isFinite(metadata.count) ? Math.min(4, Math.max(1, Math.round(metadata.count))) : 1)
+    }
     // Adopt the model chosen on a connected image node, so the node-level model
     // selector drives the generation it feeds.
     const upstreamChoice = upstream
       .filter(node => node.type === 'image')
       .map(node => resolveModelChoice(modelGroups, { channelId: nodeMetadata(node).channelId, model: nodeMetadata(node).model }, defaultChannelId))
       .find(choice => modelGroups.some(group => group.id === choice.channelId && group.models.includes(choice.model)))
-    if (upstreamChoice !== undefined) {
-      setComposerChannelId(upstreamChoice.channelId)
-      setComposerModel(upstreamChoice.model)
+    const rememberedChoice = isConfigTarget && typeof metadata.model === 'string' && metadata.model.trim() !== ''
+      ? resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
+      : undefined
+    const validRemembered = rememberedChoice !== undefined
+      && modelGroups.some(group => group.id === rememberedChoice.channelId && group.models.includes(rememberedChoice.model))
+      ? rememberedChoice
+      : undefined
+    const nextChoice = validRemembered ?? upstreamChoice
+    if (nextChoice !== undefined) {
+      setComposerChannelId(nextChoice.channelId)
+      setComposerModel(nextChoice.model)
+    } else if (isConfigTarget) {
+      const fallback = resolveModelChoice(modelGroups, { channelId: '', model: '' }, defaultChannelId)
+      setComposerChannelId(fallback.channelId)
+      setComposerModel(fallback.model)
     }
   }, [composerTarget, document, defaultChannelId, modelGroups])
+
+  // The channel list can arrive after a config node was opened (or after a
+  // reload): apply its remembered model as soon as that model is selectable.
+  useEffect(() => {
+    if (composerTarget === null || composerTarget.type !== 'config' || modelGroups.length === 0) return
+    const metadata = nodeMetadata(composerTarget)
+    if (typeof metadata.model !== 'string' || metadata.model.trim() === '') return
+    const remembered = resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
+    if (!modelGroups.some(group => group.id === remembered.channelId && group.models.includes(remembered.model))) return
+    if (composerChannelId === remembered.channelId && composerModel === remembered.model) return
+    setComposerChannelId(remembered.channelId)
+    setComposerModel(remembered.model)
+  }, [composerTarget, document, defaultChannelId, modelGroups, composerChannelId, composerModel])
 
   // Transient success notices (background removal / layer split).
   useEffect(() => {
@@ -3730,6 +3825,13 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const busyLabel = busyNodes[node.id]
     const annotations = node.type === 'image' ? liveAnnotations(node, document?.nodes ?? []) : []
     const draftRect = annotationDraft !== null && annotationDraft.nodeId === node.id ? annotationDraft.rect : null
+    const referenceOrder = referenceOrderByNodeId.get(node.id)
+    const storedPromptText = typeof metadata.prompt === 'string' ? metadata.prompt.trim() : ''
+    const configModelName = isConfig
+      ? (typeof metadata.model === 'string' && metadata.model.trim() !== ''
+          ? metadata.model.trim()
+          : resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: '' }, defaultChannelId).model)
+      : ''
     const boxStyle = (rect: CanvasRect): CSSProperties => ({
       left: `${rect.x * 100}%`,
       top: `${rect.y * 100}%`,
@@ -3758,6 +3860,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       }}
     >
       <div className={css.nodeGlow} aria-hidden="true" />
+      {referenceOrder !== undefined ? <span
+        className={css.referenceOrderBadge}
+        data-reference-order={referenceOrder}
+        title={tt('canvas.referenceOrderHint', { index: referenceOrder })}
+      >{referenceOrderLabel(referenceOrder)}</span> : null}
       {isTextual || isSketch ? <header className={css.nodeHeader}>
         <span className={css.nodeTitle}>{node.title}</span>
         {metadata.annotation !== undefined ? <span className={css.nodeTag}>{tt('canvas.annotationTag')}</span> : null}
@@ -3810,6 +3917,20 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       </div> : null}
       {isConfig ? <div className={css.configLinks} data-config-links={node.id}>
         <span className={css.composerChip}>{tt('canvas.composerLinked', { count: (document?.connections ?? []).filter(connection => connection.toNodeId === node.id).length })}</span>
+      </div> : null}
+      {isConfig ? <div className={css.configMemory} data-config-memory={node.id}>
+        <div className={css.configMemoryRow}>
+          <span className={css.configMemoryLabel}>{tt('canvas.lastPrompt')}</span>
+          <span className={css.configMemoryValue} data-empty={storedPromptText === '' ? '' : undefined} title={storedPromptText === '' ? undefined : metadata.prompt}>
+            {storedPromptText === '' ? tt('canvas.configNoPrompt') : metadata.prompt}
+          </span>
+        </div>
+        <div className={css.configMemoryRow}>
+          <span className={css.configMemoryLabel}>{tt('canvas.lastModel')}</span>
+          <span className={css.configMemoryValue} data-empty={configModelName === '' ? '' : undefined} title={configModelName === '' ? undefined : configModelName}>
+            {configModelName === '' ? tt('canvas.configNoModel') : configModelName}
+          </span>
+        </div>
       </div> : null}
       {isConfig
         ? <p className={css.configHint}>{tt('canvas.configHint')}</p>
@@ -3877,6 +3998,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             </div> : null}
             {busyLabel !== undefined ? <div className={css.nodeBusy}><span className={css.nodeSpinner} aria-hidden="true" /><span>{busyLabel}</span></div> : null}
           </div>}
+      {node.type === 'image' && !isSketch && hasImage && storedPromptText !== '' ? <div className={css.promptRecord} data-image-prompt="" title={metadata.prompt}>
+        <span className={css.promptRecordLabel}>{tt('canvas.generatedPrompt')}</span>
+        <span className={css.promptRecordText}>{metadata.prompt}</span>
+      </div> : null}
       {node.type === 'image' && !isSketch && hasImage ? <div className={css.imageFooter} data-image-footer="">
         <span className={css.imageFooterLabel}>
           {metadata.layer !== undefined
@@ -4115,7 +4240,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         placeholder={tt('canvas.composerPlaceholder')}
         rows={1}
         onPointerDown={event => event.stopPropagation()}
-        onChange={event => setComposerPrompt(event.target.value)}
+        onChange={event => {
+          const value = event.target.value
+          setComposerPrompt(value)
+          if (composerTarget.type === 'config') patchNode(composerTarget.id, { prompt: value })
+        }}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault()
@@ -4136,7 +4265,16 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           channelPlaceholder={tt('model.channelPlaceholder')}
           emptyLabel={tt('canvas.modelPlaceholder')}
           ariaLabel={tt('canvas.model')}
-          onChange={choice => { setComposerChannelId(choice.channelId); setComposerModel(choice.model) }}
+          onChange={choice => {
+            setComposerChannelId(choice.channelId)
+            setComposerModel(choice.model)
+            if (composerTarget.type === 'config') {
+              patchNode(composerTarget.id, {
+                channelId: choice.channelId === '' ? undefined : choice.channelId,
+                model: choice.model === '' ? undefined : choice.model,
+              })
+            }
+          }}
         />
         <ComposerSelect
           ariaLabel={tt('canvas.size')}
@@ -4148,7 +4286,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             { value: '16:9', label: '16:9' },
             { value: '9:16', label: '9:16' },
           ]}
-          onChange={setComposerSize}
+          onChange={value => {
+            setComposerSize(value)
+            if (composerTarget.type === 'config') patchNode(composerTarget.id, { size: value })
+          }}
         />
         <ComposerSelect
           ariaLabel={tt('canvas.quality')}
@@ -4159,13 +4300,20 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             { value: '2k', label: '2K' },
             { value: '4k', label: '4K' },
           ]}
-          onChange={setComposerQuality}
+          onChange={value => {
+            setComposerQuality(value)
+            if (composerTarget.type === 'config') patchNode(composerTarget.id, { quality: value })
+          }}
         />
         <ComposerSelect
           ariaLabel={tt('canvas.count')}
           value={String(composerCount)}
           options={[1, 2, 3, 4].map(item => ({ value: String(item), label: tt('canvas.countUnit', { count: item }) }))}
-          onChange={value => setComposerCount(Number(value))}
+          onChange={value => {
+            const count = Number(value)
+            setComposerCount(count)
+            if (composerTarget.type === 'config') patchNode(composerTarget.id, { count })
+          }}
         />
         <button
           type="button"
@@ -4626,6 +4774,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       asset={filePreviewNode.asset}
       fileKind={fileKindOfAsset(filePreviewNode.asset)}
       title={filePreviewNode.node.title}
+      prompt={filePreviewNode.node.type === 'image' ? nodeMetadata(filePreviewNode.node).prompt : undefined}
       onClose={() => setFilePreviewNodeId(null)}
     /> : null}
     {skillLibraryOpen ? <SkillLibraryDialog
