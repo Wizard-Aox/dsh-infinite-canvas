@@ -70,7 +70,7 @@
 | --- | --- |
 | `canvas_state` | 读取当前打开的画布：标题、视口、所有节点（id / 类型 / 位置 / 尺寸 / 提示词等）、选中节点以及连线 |
 | `canvas_view` | 把当前选中图片节点的像素作为图片附件展示给 Agent，用于「这张选中的图」类操作 |
-| `canvas_add_node` | 创建节点：`text` 文本、`config` 生成配置、`sketch` 草图板、`image` 图片（用已完成任务的 `task_id`，或已有图片节点的 `source_node_id` 复制）；支持坐标、标题、提示词、模型、渠道、尺寸、质量、张数、模式等 |
+| `canvas_add_node` | 创建节点：`text` 文本、`config` 生成配置、`sketch` 草图板、`image` 图片（用已完成任务的 `task_id`、已有图片节点的 `source_node_id` 复制，或用 `local_path` 直接导入本机 PNG/JPEG/WebP/GIF 作为画布素材/参考图）；支持坐标、标题、提示词、模型、渠道、尺寸、质量、张数、模式等 |
 | `canvas_update_node` | 修改已有节点：标题 / 位置 / 尺寸；文本节点内容 / 字号 / 粗体；配置节点提示词 / 模型 / 渠道 / 尺寸 / 质量 / 张数 / 模式 |
 | `canvas_connect` | 连接两个节点搭建生成工作流（拒绝自连与重复连线） |
 | `canvas_generate_image` | 使用当前配置的文生图渠道生成图片；可用默认模型或指定已配置模型；支持后台模式、查询/取消任务 |

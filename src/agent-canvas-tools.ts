@@ -5,12 +5,16 @@
  * the normal undo/autosave flow.
  */
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { basename, isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { canvasStore } from './canvas-store.ts'
 import type { CanvasPresence } from './canvas-presence.ts'
 import { ImageGenError } from './engine.ts'
 import type { ImageGenerationRuntime } from './generation-runtime.ts'
+import { imageDimensions } from './image-dimensions.ts'
+import { detectImageMime } from './image-format.ts'
 import type { CanvasNode, GeneratedImage } from './protocol.ts'
 
 export interface CanvasEditingToolOptions {
@@ -101,6 +105,36 @@ async function saveGeneratedAsset(runtime: ImageGenerationRuntime, taskId: strin
   return asset as unknown as Record<string, unknown>
 }
 
+/** Import one local raster file as a canvas image asset (for references/templates). */
+async function saveLocalImageAsset(filePath: string): Promise<Record<string, unknown>> {
+  const file = filePath.trim()
+  if (file === '' || !isAbsolute(file)) {
+    throw new ImageGenError('local_path must be an absolute path to a local PNG, JPEG, WebP or GIF image.', 'bad-request')
+  }
+  let bytes: Buffer
+  try {
+    bytes = await readFile(file)
+  } catch (error) {
+    throw new ImageGenError(`Cannot read local image "${file}": ${error instanceof Error ? error.message : String(error)}`, 'bad-request')
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > 32 * 1024 * 1024) {
+    throw new ImageGenError('Local image must be between 1 byte and 32 MB.', 'bad-request')
+  }
+  const mime = detectImageMime(bytes)
+  if (mime === undefined) throw new ImageGenError('Local image is not a supported PNG, JPEG, WebP or GIF file.', 'bad-request')
+  const size = imageDimensions(bytes)
+  if (size === undefined) throw new ImageGenError('Cannot determine local image dimensions.', 'bad-request')
+  const asset = await canvasStore.putImage({
+    data: bytes,
+    mime,
+    width: size.width,
+    height: size.height,
+    origin: 'upload',
+    name: basename(file),
+  })
+  return asset as unknown as Record<string, unknown>
+}
+
 /** Register canvas editing tools; returns an idempotent disposer. */
 export function registerCanvasEditingTools(ctx: Context, options: CanvasEditingToolOptions): () => void {
   const { presence, runtime, enabled } = options
@@ -123,7 +157,7 @@ export function registerCanvasEditingTools(ctx: Context, options: CanvasEditingT
   const disposers = [
     ctx.tools.register(defineTool({
       name: 'canvas_add_node',
-      description: 'Add one node to the currently open infinite canvas. Supported types: text (text node with optional text/font_size/bold), config (generation config node with optional prompt/model/channel_id/size/quality/count/mode), image (requires task_id from a completed canvas_generate_image/canvas_edit_image task, or source_node_id of an existing image node to duplicate), sketch (empty drawing board). Returns the new node_id and geometry. Call canvas_state first to inspect existing nodes; optional x/y are top-left world coordinates, otherwise the node is placed to the right of existing nodes. New nodes are added as an undoable canvas edit.',
+      description: 'Add one node to the currently open infinite canvas. Supported types: text (text node with optional text/font_size/bold), config (generation config node with optional prompt/model/channel_id/size/quality/count/mode), image (exactly one of: task_id from a completed canvas_generate_image/canvas_edit_image task, source_node_id of an existing image node to duplicate, or local_path of a local PNG/JPEG/WebP/GIF file to import as a canvas asset — useful for feeding reference sheets into canvas edits), sketch (empty drawing board). Returns the new node_id and geometry. Call canvas_state first to inspect existing nodes; optional x/y are top-left world coordinates, otherwise the node is placed to the right of existing nodes. New nodes are added as an undoable canvas edit.',
       parameters: {
         type: { type: 'string', required: true, enum: ['text', 'config', 'image', 'sketch'], description: 'Node type to create.' },
         title: { type: 'string', description: 'Optional display title.' },
@@ -143,6 +177,7 @@ export function registerCanvasEditingTools(ctx: Context, options: CanvasEditingT
         source_node_id: { type: 'string', description: 'Existing image node id to duplicate (type=image).' },
         task_id: { type: 'string', description: 'Completed image generation task id to place as an image node (type=image).' },
         image_index: { type: 'integer', description: 'Image index inside the task result (default 0).' },
+        local_path: { type: 'string', description: 'Absolute path of a local PNG/JPEG/WebP/GIF image to import as an image node (type=image); alternative to task_id/source_node_id.' },
       },
       output: {
         schema: nodeMutationResultSchema,
@@ -151,11 +186,9 @@ export function registerCanvasEditingTools(ctx: Context, options: CanvasEditingT
       async execute(args) {
         ensureEnabled()
         const snapshot = requirePresence(presence)
-        if (args.type === 'image' && args.task_id !== undefined && args.source_node_id !== undefined) {
-          throw new ImageGenError('Provide either task_id or source_node_id for an image node, not both.', 'bad-request')
-        }
-        if (args.type === 'image' && args.task_id === undefined && args.source_node_id === undefined) {
-          throw new ImageGenError('An image node needs task_id (completed generation task) or source_node_id (existing image node).', 'bad-request')
+        const imageSources = [args.task_id, args.source_node_id, args.local_path].filter(value => value !== undefined).length
+        if (args.type === 'image' && imageSources !== 1) {
+          throw new ImageGenError('An image node needs exactly one of task_id (completed generation task), source_node_id (existing image node) or local_path (local image file).', 'bad-request')
         }
         if (args.source_node_id !== undefined) {
           const source = snapshot.document.nodes.find(node => node.id === args.source_node_id)
@@ -176,6 +209,9 @@ export function registerCanvasEditingTools(ctx: Context, options: CanvasEditingT
         }
         if (args.type === 'image' && args.task_id !== undefined) {
           payload.asset = await saveGeneratedAsset(runtime, args.task_id, args.image_index ?? 0)
+        }
+        if (args.type === 'image' && args.local_path !== undefined) {
+          payload.asset = await saveLocalImageAsset(args.local_path)
         }
         const result = await runCommand('add_node', payload) as CanvasNodeMutationResult
         return result
