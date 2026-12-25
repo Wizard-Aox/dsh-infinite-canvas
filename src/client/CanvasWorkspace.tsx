@@ -21,7 +21,8 @@ import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, contai
 import { PosterEditor } from './PosterEditor.tsx'
 import { MaskEditor } from './MaskEditor.tsx'
 import { compositeMaskedResult } from './image-ops.ts'
-import { ModelPicker, resolveModelChoice, type ModelPickerValue } from './ModelPicker.tsx'
+import { ModelPicker, type ModelPickerValue } from './ModelPicker.tsx'
+import { resolveModelChoice } from './model-choice.ts'
 import { ImageManager } from './ImageManager.tsx'
 import type { ImageModelGroup } from './settings-scope.ts'
 import { CanvasFileBody, CanvasFileOverlay, fileKindLabel, fileKindOfAsset, fileSizeLabel } from './CanvasFilePreview.tsx'
@@ -102,6 +103,8 @@ interface CanvasWorkspaceProps {
   api: ImageGenApi
   modelGroups: ImageModelGroup[]
   defaultChannelId?: string
+  /** Configured default image model; used when no explicit model is remembered. */
+  defaultModel?: string
   connected: boolean
   /** Channels whose credentials are currently usable. */
   connectedChannelIds?: ReadonlySet<string>
@@ -1387,7 +1390,7 @@ function ComposerSelect(props: {
 }
 
 export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element {
-  const { api, modelGroups, defaultChannelId, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings } = props
+  const { api, modelGroups, defaultChannelId, defaultModel, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings } = props
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [document, setDocument] = useState<CanvasDocument | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -1569,15 +1572,15 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   /** Prompt-enhancement comparison dialog; null when closed. */
   const [enhanceDialog, setEnhanceDialog] = useState<PromptEnhanceDialogState | null>(null)
   const enhanceRequestRef = useRef(0)
-  const initialComposerChoice = resolveModelChoice(modelGroups, undefined, defaultChannelId)
+  const initialComposerChoice = resolveModelChoice(modelGroups, undefined, defaultChannelId, defaultModel)
   const [composerModel, setComposerModel] = useState(initialComposerChoice.model)
   const [composerChannelId, setComposerChannelId] = useState(initialComposerChoice.channelId)
   const modelGroupsKey = modelGroups.map(group => `${group.id}:${group.models.join(',')}`).join('|')
   useEffect(() => {
-    const next = resolveModelChoice(modelGroups, { channelId: composerChannelId, model: composerModel }, defaultChannelId)
+    const next = resolveModelChoice(modelGroups, { channelId: composerChannelId, model: composerModel }, defaultChannelId, defaultModel)
     setComposerChannelId(next.channelId)
     setComposerModel(next.model)
-  }, [modelGroupsKey, defaultChannelId])
+  }, [modelGroupsKey, defaultChannelId, defaultModel])
 
   const [composerSize, setComposerSize] = useState('auto')
   const [composerQuality, setComposerQuality] = useState('auto')
@@ -1746,9 +1749,9 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       id: newId('node'), type: 'config', title: tt('canvas.configNode'),
       x: Math.round(center.x - CONFIG_NODE_SIZE.width / 2), y: Math.round(center.y - CONFIG_NODE_SIZE.height / 2),
       width: CONFIG_NODE_SIZE.width, height: CONFIG_NODE_SIZE.height,
-      metadata: { status: 'idle' },
+      metadata: { status: 'idle', ...(defaultModel !== undefined && defaultModel.trim() !== '' ? { model: defaultModel.trim() } : {}) },
     }
-  }, [canvasCenter])
+  }, [canvasCenter, defaultModel])
 
   /** Sketch boards are image nodes carrying live stroke data; the rasterized
    *  PNG lands in `metadata.asset` (see SketchBoard) so they join generation
@@ -2854,7 +2857,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         ? composerPrompt.trim()
         : (upstreamText.length > 0 ? upstreamText.join('\n') : (annotationPlan?.texts ?? []).join('\n'))
       if (prompt === '') { setError(tt('canvas.needPrompt')); setComposerBusy(false); return }
-      const composerChoice = resolveModelChoice(modelGroups, { channelId: composerChannelId, model: composerModel }, defaultChannelId)
+      const composerChoice = resolveModelChoice(modelGroups, { channelId: composerChannelId, model: composerModel }, defaultChannelId, defaultModel)
       const model = composerChoice.model
       if (model === '') { setError(tt('canvas.needModel')); setComposerBusy(false); return }
       const count = Math.min(4, Math.max(1, Math.round(composerCount)))
@@ -2948,7 +2951,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     } finally {
       setComposerBusy(false)
     }
-  }, [annotationPlanOf, api, canvasCenter, composerBusy, composerChannelConnected, composerChannelId, composerCount, composerModel, composerPrompt, composerQuality, composerSize, defaultChannelId, modelGroups, mutate, onOpenSettings, upstreamNodes])
+  }, [annotationPlanOf, api, canvasCenter, composerBusy, composerChannelConnected, composerChannelId, composerCount, composerModel, composerPrompt, composerQuality, composerSize, defaultChannelId, defaultModel, modelGroups, mutate, onOpenSettings, upstreamNodes])
 
   // ---------------------------------------------------------- task intake
 
@@ -2960,7 +2963,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const metadata = nodeMetadata(node)
     const prompt = (metadata.prompt ?? '').trim()
     if (prompt === '') { setError(tt('canvas.needPrompt')); return }
-    const retryChoice = resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
+    const retryChoice = resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId, defaultModel)
     const model = retryChoice.model
     if (model === '') { setError(tt('canvas.needModel')); return }
     if (!channelIsConnected(retryChoice.channelId)) { setError(tt('canvas.needApi')); onOpenSettings?.(); return }
@@ -3018,7 +3021,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     }
-  }, [annotatedReference, api, channelIsConnected, defaultChannelId, modelGroups, onOpenSettings, patchNode, referenceLimitFor, upstreamNodes])
+  }, [annotatedReference, api, channelIsConnected, defaultChannelId, defaultModel, modelGroups, onOpenSettings, patchNode, referenceLimitFor, upstreamNodes])
 
   // Orphan reconciliation: a generating placeholder whose task no longer exists
   // in the host feed (e.g. the host restarted) can never complete on its own.
@@ -3496,7 +3499,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       setComposerCount(typeof metadata.count === 'number' && Number.isFinite(metadata.count) ? Math.min(4, Math.max(1, Math.round(metadata.count))) : 1)
     }
     const rememberedChoice = isConfigTarget && typeof metadata.model === 'string' && metadata.model.trim() !== ''
-      ? resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
+      ? resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId, defaultModel)
       : undefined
     const validRemembered = rememberedChoice !== undefined
       && modelGroups.some(group => group.id === rememberedChoice.channelId && group.models.includes(rememberedChoice.model))
@@ -3506,11 +3509,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       setComposerChannelId(validRemembered.channelId)
       setComposerModel(validRemembered.model)
     } else if (isConfigTarget) {
-      const fallback = resolveModelChoice(modelGroups, { channelId: '', model: '' }, defaultChannelId)
+      const fallback = resolveModelChoice(modelGroups, { channelId: '', model: '' }, defaultChannelId, defaultModel)
       setComposerChannelId(fallback.channelId)
       setComposerModel(fallback.model)
     }
-  }, [composerTarget, document, defaultChannelId, modelGroups])
+    }, [composerTarget, document, defaultChannelId, defaultModel, modelGroups])
 
   // The channel list can arrive after a config node was opened (or after a
   // reload): apply its remembered model as soon as that model is selectable.
@@ -3518,12 +3521,26 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     if (composerTarget === null || composerTarget.type !== 'config' || modelGroups.length === 0) return
     const metadata = nodeMetadata(composerTarget)
     if (typeof metadata.model !== 'string' || metadata.model.trim() === '') return
-    const remembered = resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId)
+    const remembered = resolveModelChoice(modelGroups, { channelId: metadata.channelId, model: metadata.model }, defaultChannelId, defaultModel)
     if (!modelGroups.some(group => group.id === remembered.channelId && group.models.includes(remembered.model))) return
     if (composerChannelId === remembered.channelId && composerModel === remembered.model) return
     setComposerChannelId(remembered.channelId)
     setComposerModel(remembered.model)
-  }, [composerTarget, document, defaultChannelId, modelGroups, composerChannelId, composerModel])
+  }, [composerTarget, document, defaultChannelId, defaultModel, modelGroups, composerChannelId, composerModel])
+
+  // A settings-level default-model change should take effect immediately for
+  // the canvas composer. Config nodes with an explicitly remembered model
+  // keep their own choice and are restored by the target-sync effects above.
+  const lastDefaultModelRef = useRef(defaultModel)
+  useEffect(() => {
+    if (lastDefaultModelRef.current === defaultModel) return
+    lastDefaultModelRef.current = defaultModel
+    const metadata = composerTarget === null ? undefined : nodeMetadata(composerTarget)
+    if (composerTarget?.type === 'config' && typeof metadata?.model === 'string' && metadata.model.trim() !== '') return
+    const next = resolveModelChoice(modelGroups, undefined, defaultChannelId, defaultModel)
+    setComposerChannelId(next.channelId)
+    setComposerModel(next.model)
+  }, [defaultModel, modelGroups, defaultChannelId, composerTarget])
 
   // ------------------------------------------------------ prompt enhance
 

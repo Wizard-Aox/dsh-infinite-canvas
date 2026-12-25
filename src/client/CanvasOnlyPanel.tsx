@@ -155,6 +155,7 @@ function CanvasRuntimeHost({ api, scope }: { api: ImageGenApi; scope: ImageGenSc
   const modelOptions = useMemo(() => imageModelOptions(config), [config])
   const modelGroups = modelOptions.groups
   const defaultChannelId = modelOptions.defaultChannelId
+  const defaultModel = modelOptions.defaultModel
 
   const [subscriptionStates, setSubscriptionStates] = useState<Record<SubscriptionProvider, SubscriptionChannelState>>(INITIAL_SUBSCRIPTION_STATES)
   const subscriptionChannelsKey = (config?.channels ?? [])
@@ -244,6 +245,7 @@ function CanvasRuntimeHost({ api, scope }: { api: ImageGenApi; scope: ImageGenSc
         api={api}
         modelGroups={modelGroups}
         defaultChannelId={defaultChannelId}
+        defaultModel={defaultModel}
         connected={connected}
         connectedChannelIds={connectedChannelIds}
         referenceLimitFor={referenceLimitFor}

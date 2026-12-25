@@ -8,30 +8,9 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ImageModelGroup } from './settings-scope.ts'
 import css from './model-picker.module.css'
+import { resolveModelChoice, type ModelPickerValue } from './model-choice.ts'
 
-export interface ModelPickerValue {
-  channelId: string
-  model: string
-}
-
-/** Resolve a selection against the current groups, keeping the preferred channel when possible. */
-export function resolveModelChoice(
-  groups: ImageModelGroup[],
-  value: Partial<ModelPickerValue> | undefined,
-  preferredChannelId?: string,
-): ModelPickerValue {
-  const requestedModel = value?.model?.trim() ?? ''
-  const group = groups.find(candidate => candidate.id === value?.channelId && candidate.models.includes(requestedModel))
-    ?? groups.find(candidate => candidate.id === preferredChannelId && candidate.models.includes(requestedModel))
-    ?? groups.find(candidate => candidate.models.includes(requestedModel))
-    ?? groups.find(candidate => candidate.id === value?.channelId)
-    ?? groups.find(candidate => candidate.id === preferredChannelId)
-    ?? groups[0]
-  return {
-    channelId: group?.id ?? '',
-    model: group?.models.includes(requestedModel) === true ? requestedModel : group?.models[0] ?? '',
-  }
-}
+export { resolveModelChoice, type ModelPickerValue } from './model-choice.ts'
 
 export function ModelPicker(props: {
   groups: ImageModelGroup[]
