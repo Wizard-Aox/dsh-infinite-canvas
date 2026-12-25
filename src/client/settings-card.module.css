@@ -238,6 +238,14 @@
   outline: none;
 }
 
+/* Secret inputs render as type="text" with visual masking instead of
+   type="password". Browser password managers autofill saved site passwords
+   into password fields; in the channel editor that injected the first
+   channel's saved key into the second channel's key draft. */
+.secretMasked {
+  -webkit-text-security: disc;
+}
+
 .input:focus-visible,
 .select:focus-visible {
   border-color: var(--dsw-alias-brand-primary);

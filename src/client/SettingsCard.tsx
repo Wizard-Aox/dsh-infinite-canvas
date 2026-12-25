@@ -1430,6 +1430,12 @@ function ChannelEditor(props: {
     }
   }
   const [keyDraft, setKeyDraft] = useState('')
+  // Keep the key input out of browser password-manager autofill. Edge/Chrome
+  // fill saved site passwords into type="password" fields on open; in the
+  // channel editor that silently replaced a second channel's key draft with
+  // the first channel's saved key.
+  const [keyInputUnlocked, setKeyInputUnlocked] = useState(false)
+  const keyInputId = `dsh-imagegen-channel-key-${channel.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
   const [candidates, setCandidates] = useState<string[] | null>(null)
   const [detecting, setDetecting] = useState(false)
   const [detectError, setDetectError] = useState<string | null>(null)
@@ -1681,7 +1687,7 @@ function ChannelEditor(props: {
         </> : null}
         <div className={css.editorField}>
           <div className={css.head}>
-            <label className={css.label} htmlFor="dsh-imagegen-channel-key">{t('channels.apiKey')}</label>
+            <label className={css.label} htmlFor={keyInputId}>{t('channels.apiKey')}</label>
             <div className={css.keyActions}>
               <span className={css.keyState} data-set={props.keyHeld || keyDraft !== '' ? '' : undefined}>
                 {props.keyHeld || keyDraft !== '' ? t('channels.keySet') : t('channels.keyMissing')}
@@ -1695,10 +1701,19 @@ function ChannelEditor(props: {
           </div>
           <div className={css.keyInputRow}>
             <input
-              id="dsh-imagegen-channel-key"
-              className={css.input}
-              type={showKey ? 'text' : 'password'}
+              id={keyInputId}
+              name={keyInputId}
+              className={showKey ? css.input : `${css.input} ${css.secretMasked}`}
+              type="text"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-lpignore="true"
+              data-1p-ignore="true"
+              readOnly={!keyInputUnlocked}
+              onFocus={() => { setKeyInputUnlocked(true) }}
+              onBlur={() => { setKeyInputUnlocked(false) }}
               value={keyDraft}
               placeholder={props.keyHeld ? t('channels.keyReplaceHint') : t('channels.keyMissingHint')}
               disabled={!props.writable}
@@ -1882,6 +1897,8 @@ function ValueField(props: FieldProps & {
   /** Whether a stored secret exists (enables the clear control). */
   canClear?: boolean
 }) {
+  const secret = props.secret === true
+  const [secretUnlocked, setSecretUnlocked] = useState(false)
   return (
     <div className={css.field}>
       <div className={css.head}>
@@ -1916,9 +1933,18 @@ function ValueField(props: FieldProps & {
       </div>
       <input
         id={props.id}
-        className={props.invalid ? css.inputInvalid : css.input}
-        type={props.secret === true ? 'password' : 'text'}
-        autoComplete={props.secret === true ? 'off' : undefined}
+        className={props.invalid
+          ? (secret ? `${css.inputInvalid} ${css.secretMasked}` : css.inputInvalid)
+          : (secret ? `${css.input} ${css.secretMasked}` : css.input)}
+        type="text"
+        autoComplete={secret ? 'off' : undefined}
+        autoCorrect={secret ? 'off' : undefined}
+        autoCapitalize={secret ? 'off' : undefined}
+        spellCheck={secret ? false : undefined}
+        {...secret ? { 'data-lpignore': 'true', 'data-1p-ignore': 'true' } : {}}
+        readOnly={secret && !secretUnlocked}
+        onFocus={secret ? () => { setSecretUnlocked(true) } : undefined}
+        onBlur={secret ? () => { setSecretUnlocked(false) } : undefined}
         {...props.invalid ? { 'aria-invalid': true } : {}}
         value={props.text}
         placeholder={props.placeholder ?? ''}
