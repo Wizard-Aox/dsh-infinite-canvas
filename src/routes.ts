@@ -1448,6 +1448,35 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         writeJson(res, 200, { ok: true })
       },
     },
+    // ------------------------------------------ Agent canvas commands
+    {
+      kind: 'exact',
+      path: CANVAS_API.agentCommands,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        if (deps.presence === undefined) {
+          writeJson(res, 200, { ok: false, code: 'canvas-unavailable', message: 'Canvas bridge is unavailable' })
+          return
+        }
+        if (body?.commandResult !== undefined) {
+          const report = body.commandResult as Record<string, unknown>
+          if (typeof report?.id !== 'string' || typeof report?.ok !== 'boolean') {
+            writeJson(res, 200, { ok: false, code: 'bad-request', message: 'malformed command result' })
+            return
+          }
+          const accepted = deps.presence.completeAgentCommand({
+            id: report.id,
+            ok: report.ok,
+            ...report.result === undefined ? {} : { result: report.result },
+            ...typeof report.error === 'string' ? { error: report.error } : {},
+          })
+          writeJson(res, 200, { ok: true, accepted })
+          return
+        }
+        writeJson(res, 200, { ok: true, commands: deps.presence.pollAgentCommands() })
+      },
+    },
     // ------------------------------------------------------ canvas list
     {
       kind: 'exact',

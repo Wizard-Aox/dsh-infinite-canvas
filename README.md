@@ -14,7 +14,7 @@
 [![Canvas First](https://img.shields.io/badge/design-canvas--first-f59e0b?style=flat-square)](#-为什么是无限画布核心)
 [![Fork of dsh-imagegen](https://img.shields.io/badge/fork%20of-dsh--imagegen-0ea5e9?style=flat-square&logo=github)](https://github.com/dickpy/dsh-imagegen)
 
-[✨ 核心能力](#-核心能力) · [📸 界面预览](#-界面预览) · [🧭 精简设计](#-为什么是无限画布核心) · [📦 安装](#-安装) · [🧬 与上游的关系](#-与上游的关系)
+[✨ 核心能力](#-核心能力) · [🤖 Agent 工具](#-agent-工具) · [📸 界面预览](#-界面预览) · [🧭 精简设计](#-为什么是无限画布核心) · [📦 安装](#-安装) · [🧬 与上游的关系](#-与上游的关系)
 
 </div>
 
@@ -55,9 +55,41 @@
 | 🔍 **大图预览** | 双击或右键菜单「查看图片」打开大图：以鼠标为锚点的滚轮缩放（50%–800%）、放大后拖动平移、缩放比例重置、完整提示词与模型记录 |
 | 🧭 **有序移动** | 移动 / 加入素材库采用可展开的文件夹树：点击文件夹仅选中目标，必须确认「确认加入 / 确认移动 / 确认保存」才会执行 |
 | 🚀 **懒加载缩略图** | 卡片接近可视区域时才加载并下采样为最长边 360px 的 WebP，带内存缓存与占位骨架；大图预览仍加载原图 |
-| ⚙️ **精简设置** | 设置页名称「无限画布」，仅保留 **模型**、**提示词增强设置**、**通用**（提示词注入 / 工具注入） |
+| 🤖 **Agent 工具** | 9 个 `canvas_*` 工具：读取画布与选中图片、创建/修改节点、连线，以及通过已配置渠道生成/编辑图像并把结果放回画布；由「通用 → 工具注入」实时控制注册 |
+| ⚙️ **精简设置** | 设置页名称「无限画布」，仅保留 **模型**、**提示词增强设置**、**通用**（提示词注入 / 工具注入，两个开关都真实生效） |
 
 > **关于三个标签页**：素材库 / 上传图片 / 历史生成都支持「加入画布」，都能管理图片；不再包含旧版 AI 生成标签页。
+
+---
+
+## 🤖 Agent 工具
+
+无限画布把「浏览器里的当前画布」通过宿主侧的 `CanvasPresence` 镜像和命令队列暴露给 Agent。所有工具以 `canvas_` 开头，避免与独立安装的 `dsh-imagegen` 冲突；Agent 对画布的新增、修改、连线都走画布正常的**撤销栈与自动保存**。
+
+| 工具 | 作用 |
+| --- | --- |
+| `canvas_state` | 读取当前打开的画布：标题、视口、所有节点（id / 类型 / 位置 / 尺寸 / 提示词等）、选中节点以及连线 |
+| `canvas_view` | 把当前选中图片节点的像素作为图片附件展示给 Agent，用于「这张选中的图」类操作 |
+| `canvas_add_node` | 创建节点：`text` 文本、`config` 生成配置、`sketch` 草图板、`image` 图片（用已完成任务的 `task_id`，或已有图片节点的 `source_node_id` 复制）；支持坐标、标题、提示词、模型、渠道、尺寸、质量、张数、模式等 |
+| `canvas_update_node` | 修改已有节点：标题 / 位置 / 尺寸；文本节点内容 / 字号 / 粗体；配置节点提示词 / 模型 / 渠道 / 尺寸 / 质量 / 张数 / 模式 |
+| `canvas_connect` | 连接两个节点搭建生成工作流（拒绝自连与重复连线） |
+| `canvas_generate_image` | 使用当前配置的文生图渠道生成图片；可用默认模型或指定已配置模型；支持后台模式、查询/取消任务 |
+| `canvas_edit_image` | 编辑图片；可传入任务返回的附件引用，或设 `source: "canvas_selection"` 编辑当前选中的图片节点；支持额外参考图 |
+| `canvas_get_task` | 查询生图 / 编辑任务状态；完成后返回图片引用，可在结果卡片旁直接查看 |
+| `canvas_cancel_task` | 取消排队中或运行中的生图任务 |
+
+**典型流程**
+
+1. 用户打开无限画布并选中一张图 → Agent 调 `canvas_state` / `canvas_view` 了解当前节点与像素。
+2. 想搭建工作流 → 用 `canvas_add_node` 新建文本节点与配置节点，用 `canvas_update_node` 写入提示词 / 模型等，再用 `canvas_connect` 把文本或图片节点连到配置节点。
+3. 需要出图 → `canvas_generate_image` / `canvas_edit_image`；等待完成后任务结果里会带图片引用。
+4. 把结果放回画布 → `canvas_add_node(type="image", task_id="…", image_index=0)`，生成图保存进画布资源目录并创建为可继续连线的图片节点。
+
+**开关行为**
+
+- `设置 → 无限画布 → 通用 → 工具注入`：关闭后立即注销全部 `canvas_*` 工具，Agent 不再看到它们；开启后重新注册。
+- `设置 → 无限画布 → 通用 → 提示词注入`：开启后向 Agent 注入画布使用说明和当前可用渠道/模型列表；关闭后移除该提示词段落。
+- Agent 写画布要求 DSH 窗口里正打开着无限画布；画布关闭时命令会超时返回明确错误，不会直接改磁盘上的旧文件。
 
 ---
 
@@ -72,7 +104,7 @@
 | 模板库 | 内置模板与收藏、后台定时同步 | **完整移除**（接口、同步定时器、约 4MB 样例数据） |
 | 画布生成流 | 图片节点另带模型选择器 | 模型统一由配置节点决定；新增「基于此图生成」一键续接配置 |
 | 历史与素材库 | 独立语义 | 历史保留生成记录；**保存到素材库为复制副本**，不删除历史 |
-| 宿主负担 | Studio、模板、分享、更新、对象存储、Agent 工具等 | 只保留画布依赖的生成、存储、设置与技能能力；其余逐批移除 |
+| 宿主负担 | Studio、模板、分享、更新、对象存储、面向独立生图入口的 Agent 工具等 | 只保留画布依赖的生成、存储、设置、技能与**面向画布的 `canvas_*` Agent 工具**；其余逐批移除 |
 | 数据兼容 | 使用 `/api/dsh-imagegen/*` 与 `~/.dsh/dsh-imagegen/` | **沿用同一数据目录与路由前缀**，已有画布与素材不丢；请勿同时启用上游插件 |
 
 <details>
@@ -80,7 +112,7 @@
 
 - **客户端**：只保留画布必需模块，删除了 Studio、独立结果页、独立画廊/历史、对比、电商、提示词反推等旧界面
 - **模板子系统**：后台同步定时器、模板与模板收藏接口、客户端模板 API、约 4MB 模板样例数据
-- **Agent 侧**：不再注册上游 Agent 生图工具、`/edit_image` 命令与系统提示词注入，避免和独立安装的生图插件冲突
+- **Agent 侧**：不沿用上游的 `generate_image` / `edit_image` 等独立生图工具与 `/edit_image` 命令（避免与独立安装的生图插件冲突）；改为在 `canvas_*` 命名空间下重新组织画布读写与生成工具，具体见 [Agent 工具](#-agent-工具)
 - **旧宿主路由 / 模块**：会话与 Agent 图片、图片分享、对象存储探测与后台同步、自动更新、诊断查询、客户端启动上报、任务取消 / 重试等；并删除 `image-share`、`updater`、`storage-sync` 等无用模块
 
 </details>
@@ -99,7 +131,7 @@ dsh plugin --profile web add dsh-infinite-canvas-xaihi
 
 ### 从 GitHub Release 或本地源码安装
 
-下载 [v0.2.2 Release](https://github.com/Wizard-Aox/dsh-infinite-canvas/releases/tag/v0.2.2) 中的 tarball，或克隆本仓库后构建：
+下载 [v0.3.0 Release](https://github.com/Wizard-Aox/dsh-infinite-canvas/releases/tag/v0.3.0) 中的 tarball，或克隆本仓库后构建：
 
 ```powershell
 git clone https://github.com/Wizard-Aox/dsh-infinite-canvas.git
@@ -145,6 +177,7 @@ pnpm run build
 | 默认数据目录 | `~/.dsh/dsh-imagegen/`（可在设置中覆盖本地存储目录） |
 | 画布 / 素材库 / 历史 / 临时区 | 继续读写原目录中的现有数据，升级不丢画布与图片 |
 | 设置命名空间 | 新插件行 `dsh-infinite-canvas-xaihi` 的独立命名空间 |
+| Agent 画布命令 | 内存队列，随打开的画布存活；写入仍落在既有画布文件与资源目录中 |
 | 与上游共存 | ❌ 请勿同时启用，避免路由与数据目录冲突 |
 
 ---
@@ -156,7 +189,7 @@ pnpm run build
 ```powershell
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run typecheck   # 类型检查
-pnpm test            # 存储层回归测试（隔离临时数据根）
+pnpm test            # 存储层 + Agent 画布命令桥回归测试（隔离临时数据根）
 pnpm run build       # 生成 lib/index.js 与 lib/client.js
 ```
 
@@ -170,6 +203,9 @@ dsh-infinite-canvas/
 │  ├─ index.ts                # 宿主入口、设置与路由注册
 │  ├─ protocol.ts             # 宿主/客户端协议与路由常量
 │  ├─ routes.ts               # 宿主 API 路由
+│  ├─ agent-image-tools.ts    # Agent 图像生成/编辑/任务与画布读取工具
+│  ├─ agent-canvas-tools.ts   # Agent 画布节点创建/修改/连线工具
+│  ├─ canvas-presence.ts      # 当前画布镜像 + Agent 命令队列
 │  ├─ engine.ts               # 图像生成引擎
 │  ├─ gallery-store.ts        # 素材库（嵌套文件夹、单图移动/删除/重命名）
 │  ├─ history-store.ts        # 历史生成记录
@@ -183,6 +219,7 @@ dsh-infinite-canvas/
 │     ├─ SettingsCard.tsx     # 无限画布设置页
 │     └─ ...                  # 画布组件与样式
 ├─ tests/stores.test.ts       # 存储层回归测试
+├─ tests/agent-presence.test.ts # Agent 画布命令桥回归测试
 ├─ NOTICE                     # 魔改声明与修改摘要
 ├─ THIRD_PARTY_NOTICES.md
 └─ LICENSE

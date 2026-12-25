@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument, CanvasFileKind, CanvasLayerInfo, CanvasLayerPlanItem, CanvasNode, CanvasRect, CanvasSkillConfigApplyResult, CanvasSkillConfigField, CanvasSkillConfigSaveResult, CanvasSkillConfigStep, CanvasSkillConfigView, CanvasSkillDescriptor, CanvasSkillLibrary, CanvasSkillOutput, CanvasSkillRunRequest, CanvasSkillTask, CanvasSketchStroke, GenerateRequest, GenerationTask, HistoryEntry } from '../protocol.ts'
 import type { ImageGenApi } from './api.ts'
+import type { CanvasAgentCommand, CanvasNodeMetadata } from '../protocol.ts'
 import { EDIT_REFERENCE_LIMIT, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
 import { activeImageGenLanguage, errorMessage, tt } from './helpers.ts'
 import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, containRect, cropRaster, drawAnnotation, loadRaster, rectBetween, transparencyRatio } from './image-ops.ts'
@@ -3147,6 +3148,166 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
    *  clipboard: users copy an image in another app and expect the canvas menu
    *  to take it. Keyboard paste already sees ClipboardEvent.files; this is the
    *  programmatic equivalent, with the internal clipboard as fallback. */
+  /** Apply one host-side Agent command inside the normal undo/autosave flow. */
+  const applyAgentCommand = useCallback((command: CanvasAgentCommand): Record<string, unknown> => {
+    const current = documentRef.current
+    if (current === null) throw new Error('No canvas is open in the DSH window.')
+    const payload = command.payload
+    const commitDocument = (next: CanvasDocument): void => {
+      mutate(() => next)
+      documentRef.current = next
+    }
+    const summary = (node: CanvasNode): Record<string, unknown> => ({
+      node_id: node.id, type: node.type, title: node.title,
+      x: node.x, y: node.y, width: node.width, height: node.height,
+    })
+    if (command.action === 'add_node') {
+      const id = typeof payload.id === 'string' && payload.id !== '' ? payload.id : newId('node')
+      if (current.nodes.some(candidate => candidate.id === id)) throw new Error(`Canvas node "${id}" already exists.`)
+      const type = String(payload.type ?? '')
+      let node: CanvasNode
+      if (type === 'text') {
+        node = createTextNode()
+        const metadata: CanvasNodeMetadata = { ...(node.metadata ?? {}) }
+        if (typeof payload.text === 'string') metadata.text = payload.text
+        if (typeof payload.font_size === 'number' && Number.isFinite(payload.font_size)) metadata.fontSize = Math.max(8, Math.min(96, Math.round(payload.font_size)))
+        if (typeof payload.bold === 'boolean') metadata.bold = payload.bold
+        node = { ...node, metadata }
+      } else if (type === 'config') {
+        node = createConfigNode()
+        const metadata: CanvasNodeMetadata = { ...(node.metadata ?? {}) }
+        if (typeof payload.prompt === 'string') metadata.prompt = payload.prompt
+        if (typeof payload.model === 'string' && payload.model !== '') metadata.model = payload.model
+        if (typeof payload.channel_id === 'string' && payload.channel_id !== '') metadata.channelId = payload.channel_id
+        if (typeof payload.size === 'string' && payload.size !== '') metadata.size = payload.size
+        if (typeof payload.quality === 'string' && payload.quality !== '') metadata.quality = payload.quality
+        if (typeof payload.count === 'number' && Number.isFinite(payload.count)) metadata.count = Math.max(1, Math.min(4, Math.round(payload.count)))
+        if (payload.mode === 'image' || payload.mode === 'text') metadata.mode = payload.mode
+        node = { ...node, metadata }
+      } else if (type === 'sketch') {
+        node = createSketchNode()
+      } else if (type === 'image') {
+        let asset: CanvasAssetRef | undefined
+        if (typeof payload.asset === 'object' && payload.asset !== null) asset = payload.asset as CanvasAssetRef
+        else if (typeof payload.source_node_id === 'string' && payload.source_node_id !== '') {
+          const source = current.nodes.find(candidate => candidate.id === payload.source_node_id)
+          if (source === undefined) throw new Error(`Source node "${payload.source_node_id}" was not found.`)
+          asset = source.metadata?.asset
+        }
+        if (asset === undefined || asset.kind === 'file' || !asset.mime.startsWith('image/')) {
+          throw new Error('An image node needs a generated task image or an existing image source node.')
+        }
+        node = createImageNode(asset)
+      } else {
+        throw new Error(`Unsupported node type "${type}". Use text, config, image, or sketch.`)
+      }
+      if (typeof payload.title === 'string' && payload.title.trim() !== '') node.title = payload.title.trim()
+      const targetX = typeof payload.x === 'number' && Number.isFinite(payload.x) ? Math.round(payload.x) : undefined
+      const targetY = typeof payload.y === 'number' && Number.isFinite(payload.y) ? Math.round(payload.y) : undefined
+      if (targetX !== undefined || targetY !== undefined) {
+        node.x = targetX ?? node.x
+        node.y = targetY ?? node.y
+      } else if (current.nodes.length > 0) {
+        let right = -Infinity
+        let top = Infinity
+        for (const existing of current.nodes) {
+          right = Math.max(right, existing.x + existing.width)
+          top = Math.min(top, existing.y)
+        }
+        node.x = Math.round(right + NODE_GAP)
+        node.y = Math.round(top)
+      }
+      node = { ...node, id }
+      commitDocument({ ...current, nodes: [...current.nodes, node] })
+      if (payload.select === true) { selectedIdsRef.current = new Set([id]); setSelectedIds(new Set([id])); setSelectedConnectionId(null) }
+      return { ...summary(node), message: `Added ${node.type} node "${node.title}".` }
+    }
+    if (command.action === 'update_node') {
+      const nodeId = typeof payload.node_id === 'string' ? payload.node_id : ''
+      const existing = current.nodes.find(candidate => candidate.id === nodeId)
+      if (existing === undefined) throw new Error(`Canvas node "${nodeId}" was not found.`)
+      const metadata: CanvasNodeMetadata = { ...(existing.metadata ?? {}) }
+      const next: CanvasNode = { ...existing, metadata }
+      if (typeof payload.title === 'string' && payload.title.trim() !== '') next.title = payload.title.trim()
+      if (typeof payload.x === 'number' && Number.isFinite(payload.x)) next.x = Math.round(payload.x)
+      if (typeof payload.y === 'number' && Number.isFinite(payload.y)) next.y = Math.round(payload.y)
+      if (typeof payload.width === 'number' && Number.isFinite(payload.width)) next.width = Math.max(80, Math.round(payload.width))
+      if (typeof payload.height === 'number' && Number.isFinite(payload.height)) next.height = Math.max(60, Math.round(payload.height))
+      if (existing.type === 'text') {
+        if (typeof payload.text === 'string') metadata.text = payload.text
+        if (typeof payload.font_size === 'number' && Number.isFinite(payload.font_size)) metadata.fontSize = Math.max(8, Math.min(96, Math.round(payload.font_size)))
+        if (typeof payload.bold === 'boolean') metadata.bold = payload.bold
+      } else if (existing.type === 'config') {
+        if (typeof payload.prompt === 'string') metadata.prompt = payload.prompt
+        if (typeof payload.model === 'string') metadata.model = payload.model
+        if (typeof payload.channel_id === 'string') metadata.channelId = payload.channel_id
+        if (typeof payload.size === 'string' && payload.size !== '') metadata.size = payload.size
+        if (typeof payload.quality === 'string' && payload.quality !== '') metadata.quality = payload.quality
+        if (typeof payload.count === 'number' && Number.isFinite(payload.count)) metadata.count = Math.max(1, Math.min(4, Math.round(payload.count)))
+        if (payload.mode === 'image' || payload.mode === 'text') metadata.mode = payload.mode
+      }
+      commitDocument({ ...current, nodes: current.nodes.map(candidate => candidate.id === nodeId ? next : candidate) })
+      if (payload.select === true) { selectedIdsRef.current = new Set([nodeId]); setSelectedIds(new Set([nodeId])); setSelectedConnectionId(null) }
+      return { ...summary(next), message: `Updated canvas node "${next.title}".` }
+    }
+    if (command.action === 'connect') {
+      const fromId = typeof payload.from_node_id === 'string' ? payload.from_node_id : ''
+      const toId = typeof payload.to_node_id === 'string' ? payload.to_node_id : ''
+      if (fromId === toId) throw new Error('Cannot connect a node to itself.')
+      if (!current.nodes.some(candidate => candidate.id === fromId)) throw new Error(`Source node "${fromId}" was not found.`)
+      if (!current.nodes.some(candidate => candidate.id === toId)) throw new Error(`Target node "${toId}" was not found.`)
+      if (current.connections.some(candidate => candidate.fromNodeId === fromId && candidate.toNodeId === toId)) {
+        throw new Error('These nodes are already connected.')
+      }
+      const connection: CanvasConnection = {
+        id: typeof payload.connection_id === 'string' && payload.connection_id !== '' ? payload.connection_id : newId('edge'),
+        fromNodeId: fromId,
+        toNodeId: toId,
+      }
+      commitDocument({ ...current, connections: [...current.connections, connection] })
+      return { connection_id: connection.id, from_node_id: fromId, to_node_id: toId, message: 'Connected canvas nodes.' }
+    }
+    throw new Error(`Unsupported canvas Agent action "${String(command.action)}".`)
+  }, [api, createConfigNode, createImageNode, createSketchNode, createTextNode, mutate])
+
+  // Agent tools queue canvas edits on the host; poll them while this canvas is open.
+  useEffect(() => {
+    let disposed = false
+    let timer: number | undefined
+    const seen = new Set<string>()
+    const poll = async (): Promise<void> => {
+      if (disposed) return
+      try {
+        const commands = await api.canvasAgentCommands()
+        for (const command of commands) {
+          if (disposed) return
+          if (seen.has(command.id)) continue
+          seen.add(command.id)
+          if (seen.size > 512) {
+            const first = seen.values().next().value
+            if (first !== undefined) seen.delete(first)
+          }
+          try {
+            const result = applyAgentCommand(command)
+            const updated = documentRef.current
+            if (updated !== null) {
+              await api.canvasPresence({ document: updated, selectedIds: [...selectedIdsRef.current] }).catch(() => { /* non-critical mirror */ })
+            }
+            await api.reportCanvasAgentCommand({ id: command.id, ok: true, result })
+          } catch (caught) {
+            await api.reportCanvasAgentCommand({ id: command.id, ok: false, error: errorMessage(caught) }).catch(() => { /* host timed out */ })
+          }
+        }
+      } catch { /* bridge is best-effort while the plugin reloads */ }
+      if (!disposed) timer = window.setTimeout(() => { void poll() }, 300)
+    }
+    void poll()
+    return () => {
+      disposed = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [api, applyAgentCommand])
+
   const pasteFromClipboard = useCallback(async (position?: Point): Promise<void> => {
     try {
       if (typeof navigator.clipboard?.read === 'function') {

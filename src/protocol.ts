@@ -8,7 +8,7 @@
 export const IMAGEGEN_SETTINGS_NAMESPACE = 'dsh-imagegen'
 
 /** Published package version shared by the host updater and the client UI. */
-export const PLUGIN_VERSION = '0.2.2'
+export const PLUGIN_VERSION = '0.3.0'
 
 /** Same-origin route family, with profile-controlled host-authenticated remote access. */
 export const SETTINGS_API = {
@@ -305,6 +305,8 @@ export const CANVAS_API = {
   filePreview: '/api/dsh-imagegen/canvas/file/preview',
   /** Browser-reported active canvas + selection for Agent tools. */
   presence: '/api/dsh-imagegen/canvas/presence',
+  /** Agent → browser canvas command poll / result report. */
+  agentCommands: '/api/dsh-imagegen/canvas/agent/commands',
 } as const
 
 /** Same-origin route family for canvas skills (catalog + run control). */
@@ -1095,6 +1097,24 @@ export interface CanvasDocument {
 export interface CanvasPresencePayload {
   document: CanvasDocument
   selectedIds: string[]
+}
+
+export type CanvasAgentCommandAction = 'add_node' | 'update_node' | 'connect'
+
+/** One command queued by a host-side Agent tool for the open canvas. */
+export interface CanvasAgentCommand {
+  id: string
+  action: CanvasAgentCommandAction
+  payload: Record<string, unknown>
+  createdAt: number
+}
+
+/** Browser execution report for one queued Agent command. */
+export interface CanvasAgentCommandReport {
+  id: string
+  ok: boolean
+  result?: unknown
+  error?: string
 }
 
 export interface CanvasSummary {

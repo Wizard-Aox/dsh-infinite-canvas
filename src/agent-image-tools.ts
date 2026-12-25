@@ -70,6 +70,7 @@ interface CanvasStateResult {
   viewport: CanvasDocument['viewport']
   selected: CanvasNodeSummary[]
   nodes: CanvasNodeSummary[]
+  connections: Array<{ id: string; from_node_id: string; to_node_id: string }>
   message: string
 }
 
@@ -158,6 +159,19 @@ const canvasStateSchema = {
     viewport: { ...canvasViewportSchema, required: true },
     selected: { type: 'array', required: true, items: canvasNodeSummarySchema },
     nodes: { type: 'array', required: true, items: canvasNodeSummarySchema },
+    connections: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          from_node_id: { type: 'string', required: true },
+          to_node_id: { type: 'string', required: true },
+        },
+      },
+    },
     message: { type: 'string', required: true },
   },
 } as const
@@ -382,7 +396,7 @@ function renderTaskResult(value: AgentTaskResult): Array<{ type: 'text'; text: s
   // Generated images are presentation output, not model input. Keeping the
   // model-facing result textual lets image generation work with text-only
   // conversation models while preserving the attachment references needed by
-  // edit_image.
+  // canvas_edit_image.
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
 
@@ -534,7 +548,7 @@ export function registerAgentImageTools(
       task_id: task.id,
       status: task.status,
       message: task.status === 'completed'
-        ? `Generation completed. The images are shown beside this tool call and can be reused as source_image in edit_image.${task.result?.partialError === undefined ? '' : ` ${task.result.partialError}`}`
+        ? `Generation completed. The images are shown beside this tool call and can be reused as source_image in canvas_edit_image.${task.result?.partialError === undefined ? '' : ` ${task.result.partialError}`}`
         : task.status === 'failed'
           ? 'Generation failed.'
           : task.status === 'cancelled'
@@ -548,8 +562,8 @@ export function registerAgentImageTools(
   const waitForTask = (id: string, signal: AbortSignal | undefined, timeoutMs?: number): Promise<GenerationTask> => waitForAgentImageTask(runtime, id, signal, timeoutMs)
   const disposers = [
     ctx.tools.register(defineTool({
-      name: 'generate_image',
-      description: 'Generate an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use get_image_generation_task explicitly. Only use models configured for this plugin; omit model to use the configured default image model (or the first model when none is configured).',
+      name: 'canvas_generate_image',
+      description: 'Generate an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use canvas_get_task explicitly. Only use models configured for this plugin; omit model to use the configured default image model (or the first model when none is configured).',
       parameters: {
         prompt: { type: 'string', required: true, description: 'Detailed image-generation prompt.' },
         model: { type: 'string', description: 'One of the configured image models. Defaults to the configured default image model, or the first model when none is configured.' },
@@ -584,11 +598,11 @@ export function registerAgentImageTools(
       },
     })),
     ctx.tools.register(defineTool({
-      name: 'edit_image',
-      description: 'Edit an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use get_image_generation_task explicitly. source_image must be an image reference returned by a completed generation or get_image_generation_task; pass that entire object unchanged. Alternatively set source to "canvas_selection" to use the image node the user selected on the infinite canvas. reference_images adds up to thirteen more references for models that accept several; Nano Banana 3 accepts 14 references total on Gemini-native or Images channels (Chat Completions caps at 10), while narrower channels reject requests over their supported limit. Only configured image models are allowed; omit model to use the configured default image model (or the first model when none is configured).',
+      name: 'canvas_edit_image',
+      description: 'Edit an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use canvas_get_task explicitly. source_image must be an image reference returned by a completed generation or canvas_get_task; pass that entire object unchanged. Alternatively set source to "canvas_selection" to use the image node the user selected on the infinite canvas. reference_images adds up to thirteen more references for models that accept several; Nano Banana 3 accepts 14 references total on Gemini-native or Images channels (Chat Completions caps at 10), while narrower channels reject requests over their supported limit. Only configured image models are allowed; omit model to use the configured default image model (or the first model when none is configured).',
       parameters: {
         prompt: { type: 'string', required: true, description: 'How to transform the source image.' },
-        source_image: { ...imageRefSchema, description: 'Image reference returned by get_image_generation_task. Required unless source is "canvas_selection".' },
+        source_image: { ...imageRefSchema, description: 'Image reference returned by canvas_get_task. Required unless source is "canvas_selection".' },
         source: { type: 'string', description: 'Set to "canvas_selection" to edit the first image node currently selected on the infinite canvas.' },
         reference_images: {
           type: 'array',
@@ -671,14 +685,19 @@ export function registerAgentImageTools(
           viewport: snapshot.document.viewport,
           selected: selectedNodes,
           nodes,
+          connections: snapshot.document.connections.map(edge => ({
+            id: edge.id,
+            from_node_id: edge.fromNodeId,
+            to_node_id: edge.toNodeId,
+          })),
           message: selectedNodes.length === 0
-            ? 'No canvas node is selected. Ask the user to select an image node first.'
+            ? 'No canvas node is selected.'
             : `The user has ${selectedNodes.length} canvas node(s) selected.`,
         } satisfies CanvasStateResult
       },
     })),
     ctx.tools.register(defineTool({
-      name: 'view_canvas',
+      name: 'canvas_view',
       description: 'Show the images of the currently selected canvas image node(s) beside this tool call. Use it when the user says “this selected image” and you need to see its pixels. If the selection contains no image node, the result says so instead of guessing.',
       parameters: {},
       output: {
@@ -704,9 +723,9 @@ export function registerAgentImageTools(
       },
     })),
     ctx.tools.register(defineTool({
-      name: 'get_image_generation_task',
-      description: 'Check an image-generation task status. Completed tasks return image references; their images are shown beside this tool call and the references can be passed to edit_image. Generation tools normally wait for completion, so use this for explicit recovery or status checks.',
-      parameters: { task_id: { type: 'string', required: true, description: 'Task id returned by generate_image or edit_image.' } },
+      name: 'canvas_get_task',
+      description: 'Check an image-generation task status. Completed tasks return image references; their images are shown beside this tool call and the references can be passed to canvas_edit_image. Generation tools normally wait for completion, so use this for explicit recovery or status checks.',
+      parameters: { task_id: { type: 'string', required: true, description: 'Task id returned by canvas_generate_image or canvas_edit_image.' } },
       output: {
         schema: taskResultSchema,
         render: (_args, value) => renderTaskResult(value),
@@ -719,9 +738,9 @@ export function registerAgentImageTools(
       },
     })),
     ctx.tools.register(defineTool({
-      name: 'cancel_image_generation_task',
+      name: 'canvas_cancel_task',
       description: 'Cancel a queued or running image generation task.',
-      parameters: { task_id: { type: 'string', required: true, description: 'Task id returned by generate_image or edit_image.' } },
+      parameters: { task_id: { type: 'string', required: true, description: 'Task id returned by canvas_generate_image or canvas_edit_image.' } },
       output: {
         schema: taskResultSchema,
         render: (_args, value) => renderTaskResult(value),

@@ -25,9 +25,14 @@ Summary of modifications since the upstream snapshot:
   prompt-reverse/e-commerce views, and other non-canvas UI surfaces.
 - Removed the template subsystem (background sync timer, template routes,
   template favorites, client template APIs and ~4MB bundled prompt snapshots).
-- Removed upstream Agent image tools / edits / system-prompt registration from
-  the active plugin surfaces to avoid clashing with a separately installed
-  image-generation plugin.
+- Replaced upstream's standalone Agent image tools and slash command with a
+  canvas-scoped `canvas_*` tool family registered from the plugin's own
+  tools/attachments scope (v0.3.0): read canvas state and selected image pixels;
+  add/update text, config, image and sketch nodes; connect nodes; generate/edit
+  images and query/cancel tasks; place completed task images back on the canvas.
+  The "tool injection" and "prompt injection" settings now live-register and
+  unregister the tools and guidance; canvas writes are executed by the open
+  browser canvas through an in-memory host command queue and stay undoable.
 - Removed unused legacy host routes and modules for conversation/agent images,
   image sharing, object-storage probing, self-update checks, diagnostics
   readback, client boot reporting, task cancel/retry, and background

@@ -5,7 +5,7 @@
 
 import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type UpdateInfo } from '../protocol.ts'
 import { SHARE_API, TEMP_UPLOAD_API } from '../protocol.ts'
-import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryPlacement, TempUploadedImage } from '../protocol.ts'
+import type { CanvasAgentCommand, CanvasAgentCommandReport, GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryPlacement, TempUploadedImage } from '../protocol.ts'
 import { activeImageGenLanguage } from './helpers.ts'
 
 /** Error carrying the route's JSON error message. */
@@ -445,6 +445,19 @@ export class ImageGenApi {
   /** Mirror the active canvas and selection so Agent tools can read them. */
   async canvasPresence(payload: CanvasPresencePayload | null): Promise<void> {
     const response = await fetch(CANVAS_API.presence, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload === null ? { clear: true } : payload) })
+    await readEnvelope<{ ok: true }>(response)
+  }
+
+  /** Poll host-side Agent commands queued for the open canvas. */
+  async canvasAgentCommands(): Promise<CanvasAgentCommand[]> {
+    const response = await fetch(CANVAS_API.agentCommands, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+    const body = await response.json() as { ok?: boolean; commands?: CanvasAgentCommand[] }
+    return body.ok === true && Array.isArray(body.commands) ? body.commands : []
+  }
+
+  /** Report the outcome of one Agent canvas command back to the host. */
+  async reportCanvasAgentCommand(report: CanvasAgentCommandReport): Promise<void> {
+    const response = await fetch(CANVAS_API.agentCommands, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commandResult: report }) })
     await readEnvelope<{ ok: true }>(response)
   }
 
