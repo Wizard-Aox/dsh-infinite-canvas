@@ -11,7 +11,7 @@
 import { isChatCompletionsUrl, isModelScopeInference, resolveChannelProtocol, type ChannelProtocolPreference, type GeneratedImage, type GenerateRequest, type GenerateResult } from './protocol.ts'
 import { detectImageMime } from './image-format.ts'
 import { imageDimensions } from './image-dimensions.ts'
-import { describeModel, familyIdOf, geminiImageSizeCap, isNanoBanana3, modelFamily, promptCharLimit } from './model-catalog.ts'
+import { closestGeminiAspectRatio, describeModel, familyIdOf, geminiImageSizeCap, isNanoBanana3, modelFamily, promptCharLimit } from './model-catalog.ts'
 import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, upstreamEditReferenceLimit, usesJsonGenerationEdits } from './edit-reference-policy.ts'
 import { validImageExtraBody, type ImageExtraBody } from './image-extra-body.ts'
 import { bodyByteLength, excerptOf, networkErrorFields, readResponseExcerpt, readResponseText, recordDiagnostic, type DiagnosticPhase } from './diagnostics-store.ts'
@@ -1728,6 +1728,21 @@ function geminiImageSize(model: string, quality: string): string {
 }
 
 /**
+ * Derive an explicit aspect ratio from the primary edit reference for
+ * `size: 'auto'`. Gemini's native endpoint (and most chat relays) default to
+ * 1:1 when aspectRatio is omitted, so passing the reference's closest
+ * supported ratio is what preserves the source proportions in edit mode.
+ */
+function referenceImageAspectRatio(request: GenerateRequest): string | undefined {
+  if (request.mode !== 'edit' || typeof request.image !== 'string' || request.image === '') return undefined
+  const parsed = parseDataUrl(request.image)
+  if (parsed === undefined) return undefined
+  const dimensions = imageDimensions(Buffer.from(parsed.base64, 'base64'))
+  if (dimensions === undefined) return undefined
+  return closestGeminiAspectRatio(dimensions.width, dimensions.height)
+}
+
+/**
  * Auth header for a Gemini-native request.
  *
  * Google's own AI Studio endpoint accepts the API key only through
@@ -1774,7 +1789,12 @@ async function requestOneChatImage(
     const chatModel = wireModel(request)
     const chatImageConfig: Record<string, string> = {}
     if (modelFamily(chatModel) === 'nanobanana') {
-      if (request.size !== '' && request.size !== 'auto') chatImageConfig.aspect_ratio = request.size
+      if (request.size !== '' && request.size !== 'auto') {
+        chatImageConfig.aspect_ratio = request.size
+      } else {
+        const autoAspect = referenceImageAspectRatio(request)
+        if (autoAspect !== undefined) chatImageConfig.aspect_ratio = autoAspect
+      }
       if (request.quality !== '' && request.quality !== 'auto') chatImageConfig.image_size = geminiImageSize(chatModel, request.quality)
     }
     const requestBody = JSON.stringify({
@@ -1962,7 +1982,12 @@ async function requestOneGeminiImage(
   }
   const extraImageConfig = geminiRecordOf(extra?.imageConfig) ?? geminiRecordOf(extra?.image_config)
   if (extraImageConfig !== undefined) Object.assign(imageConfig, extraImageConfig)
-  if (request.size !== '' && request.size !== 'auto') imageConfig.aspectRatio = request.size
+  if (request.size !== '' && request.size !== 'auto') {
+    imageConfig.aspectRatio = request.size
+  } else if (imageConfig.aspectRatio === undefined) {
+    const autoAspect = referenceImageAspectRatio(request)
+    if (autoAspect !== undefined) imageConfig.aspectRatio = autoAspect
+  }
   if (request.quality !== '' && request.quality !== 'auto') imageConfig.imageSize = geminiImageSize(model, request.quality)
   if (Object.keys(imageConfig).length > 0) generationConfig.imageConfig = imageConfig
   const body: Record<string, unknown> = { contents: [{ role: 'user', parts }] }

@@ -254,3 +254,41 @@ export function isLikelyImageModelId(model: string): boolean {
 export function modelFamily(model: string): ModelFamily {
   return describeModel(model).family
 }
+
+/**
+ * Aspect ratios accepted by Gemini's native imageConfig.aspectRatio field.
+ * Kept to the common Gemini image set so auto-derived ratios also work on
+ * older Gemini image models that do not support extreme panorama ratios.
+ */
+const GEMINI_COMMON_ASPECT_RATIOS: ReadonlyArray<{ label: string; value: number }> = [
+  { label: '1:1', value: 1 },
+  { label: '2:3', value: 2 / 3 },
+  { label: '3:2', value: 3 / 2 },
+  { label: '3:4', value: 3 / 4 },
+  { label: '4:3', value: 4 / 3 },
+  { label: '4:5', value: 4 / 5 },
+  { label: '5:4', value: 5 / 4 },
+  { label: '9:16', value: 9 / 16 },
+  { label: '16:9', value: 16 / 9 },
+  { label: '21:9', value: 21 / 9 },
+]
+
+/**
+ * Pick the Gemini aspect ratio closest to a reference image's dimensions.
+ * Editing with `size: 'auto'` uses this to preserve the input's proportions:
+ * omitting imageConfig.aspectRatio makes Gemini silently default to 1:1.
+ */
+export function closestGeminiAspectRatio(width: number, height: number): string | undefined {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined
+  const target = Math.log(width / height)
+  let best = GEMINI_COMMON_ASPECT_RATIOS[0]!
+  let bestDistance = Number.POSITIVE_INFINITY
+  for (const candidate of GEMINI_COMMON_ASPECT_RATIOS) {
+    const distance = Math.abs(Math.log(candidate.value) - target)
+    if (distance < bestDistance) {
+      best = candidate
+      bestDistance = distance
+    }
+  }
+  return best.label
+}

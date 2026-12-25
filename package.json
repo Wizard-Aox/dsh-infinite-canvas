@@ -100,6 +100,6 @@
     "build": "tsdown",
     "watch": "tsdown --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types tests/stores.test.ts && node --experimental-strip-types tests/agent-presence.test.ts && node --experimental-strip-types tests/model-choice.test.ts"
+    "test": "node --experimental-strip-types tests/stores.test.ts && node --experimental-strip-types tests/agent-presence.test.ts && node --experimental-strip-types tests/model-choice.test.ts && node --experimental-strip-types tests/aspect-ratio.test.ts"
   }
 }
