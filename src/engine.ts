@@ -77,6 +77,33 @@ const TRANSIENT_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521
 const TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 const TRANSIENT_RETRY_BASE_DELAY_MS = 1_500
 
+/** Whether a relay rejected the Images edits endpoint because the model is Gemini image-to-image only. */
+function isGeminiImagesEditUnsupported(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /gemini/i.test(message)
+    && /images edits endpoint/i.test(message)
+    && /(?:not supported|unsupported|does not support)/i.test(message)
+}
+
+/**
+ * Auto-protocol channels whose base URL is an OpenAI-style /v1 root are probed
+ * through Images first. Some relays (e.g. a Gemini group added with protocol
+ * auto) reject /images/edits for Nano Banana 3/Pro with a specific message
+ * while serving the same credentials through an OpenAI-compatible chat route
+ * (with image_config) or through /v1beta/models/<id>:generateContent. In that
+ * exact case only, try Chat Completions first and native Gemini next.
+ */
+export function shouldFallbackFromImagesEditForNano(
+  upstream: Pick<UpstreamConfig, 'apiUrlFull' | 'protocol'>,
+  request: Pick<GenerateRequest, 'mode' | 'model' | 'upstream'>,
+  error: unknown,
+): boolean {
+  if (upstream.apiUrlFull === true || request.mode !== 'edit') return false
+  if (upstream.protocol !== undefined && upstream.protocol !== 'auto') return false
+  const wire = (request.upstream ?? request.model).trim()
+  return modelFamily(wire) === 'nanobanana' && isGeminiImagesEditUnsupported(error)
+}
+
 /**
  * Re-run one upstream call while the failure looks transient. Every failed
  * attempt has already been recorded by the request site's diagnostics, so the
@@ -91,6 +118,7 @@ async function withTransientRetry<T>(run: () => Promise<T>, signal?: AbortSignal
     } catch (error) {
       const retryable = error instanceof ImageGenError
         && signal?.aborted !== true
+        && !isGeminiImagesEditUnsupported(error)
         && (error.code === 'upstream-unreachable'
           || (error.status !== undefined && TRANSIENT_RETRY_STATUSES.has(error.status)))
       if (!retryable || attempt >= TRANSIENT_RETRY_MAX_ATTEMPTS) throw error
@@ -2162,7 +2190,22 @@ export async function generateImage(upstream: UpstreamConfig, request: GenerateR
   const settled = await Promise.allSettled(
     Array.from({ length: count }, () => withTransientRetry(() => requestOneImage(baseUrl, requestUpstream, request, params, options.signal), options.signal)),
   )
-  return finalizeResult(fanOutResult(settled, count), request)
+  try {
+    return finalizeResult(fanOutResult(settled, count), request)
+  } catch (error) {
+    if (shouldFallbackFromImagesEditForNano(upstream, request, error)) {
+      try {
+        // Most relay groups exposing a /v1 root serve Nano Banana 3/Pro on the
+        // OpenAI-compatible chat route (the engine already sends image_config).
+        return finalizeResult(await generateChatCompletionImages(upstream, baseUrl, request, options.signal), request)
+      } catch (chatError) {
+        if (options.signal?.aborted === true) throw chatError
+        // Some other relays only support the Gemini-native route at /v1beta.
+        return finalizeResult(await generateGeminiImages(upstream, baseUrl, request, options.signal), request)
+      }
+    }
+    throw error
+  }
 }
 
 /**

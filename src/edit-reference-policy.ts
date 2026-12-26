@@ -1,6 +1,11 @@
 import { describeModel, familyIdOf, isNanoBanana3 } from './model-catalog.ts'
 import { isModelScopeInference, resolveChannelProtocol, type ChannelConfig } from './protocol.ts'
 
+/** Nano Banana 3 and the relay alias `nano-banana-pro` share Gemini 3-class inputs. */
+function isNanoBanana3OrPro(model: string): boolean {
+  return isNanoBanana3(model) || /^(?:(?:google-)?gemini-)?nano-?banana-?pro(?:[-_.]|$)/.test(familyIdOf(model))
+}
+
 export const EDIT_REFERENCE_LIMIT = 10
 export const EDIT_REFERENCE_MAX_BYTES = 10 * 1024 * 1024
 // 30 MiB of raw references expands to ~40 MiB of base64 in the submit JSON.
@@ -35,14 +40,22 @@ export function upstreamEditReferenceLimit(model: string, channel: EditChannel =
     // references natively, and the Nano Banana 2.x aliases do as well; older
     // Gemini image models document three.
     const id = familyIdOf(model)
-    return isNanoBanana3(model)
+    return isNanoBanana3OrPro(model)
       || /^(?:(?:google-)?gemini-)?nano-?banana-?2(?:\.\d+)?(?:[-_.]|$)/.test(id)
       || /^gemini-3(?:\.\d+)?-(?:pro|flash)(?:-lite)?-image(?:[-_.]|$)/.test(id) ? 14 : 3
   }
   if (usesJsonGenerationEdits(channel)) return 1 // #117 defines one string-valued image, not an array.
   if (channel.preset === 'cloudflare-workers-ai') return 1
   const { family } = describeModel(model)
-  if (family === 'nanobanana') return isNanoBanana3(model) ? 14 : 1
+  if (family === 'nanobanana') {
+    // An auto-protocol channel with a /v1 base URL is probed through Images
+    // first; Nano Banana 3/Pro edits transparently fall back to native Gemini
+    // when the gateway rejects /images/edits, so they need the native limit.
+    const autoFallback = (channel.protocol === undefined || channel.protocol === 'auto')
+      && channel.apiUrlFull !== true
+      && isNanoBanana3OrPro(model)
+    return isNanoBanana3(model) || autoFallback ? 14 : 1
+  }
   if (['grok', 'dall-e', 'cloudflare'].includes(family)) return 1
   if (!channel.apiUrlFull) {
     const url = channel.apiUrl ?? ''
