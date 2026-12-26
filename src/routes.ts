@@ -870,7 +870,10 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         res.writeHead(200, {
           'content-type': found.mime,
           'content-length': found.data.length,
-          'cache-control': 'private, max-age=3600',
+          // Assets are content-addressed (hash in the file name), so an inline
+          // image/file never changes under the same URL. Let the browser keep it
+          // across canvas visits instead of re-fetching large originals hourly.
+          'cache-control': 'private, max-age=31536000, immutable',
         })
         res.end(found.data)
       },

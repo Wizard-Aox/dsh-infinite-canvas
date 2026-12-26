@@ -17,6 +17,7 @@ import {
   placeConfigRun,
   resolveConfigNodeInputs,
   updateNodeInDocument,
+  visibleCanvasNodes,
   type ConfigRunPlacementInput,
 } from '../src/canvas-commands.ts'
 import type { CanvasAssetRef, CanvasDocument } from '../src/protocol.ts'
@@ -181,5 +182,24 @@ try {
   await fs.rm(root, { recursive: true, force: true })
 }
 void PNG
+
+// 6. Viewport culling for canvas virtualization.
+const cullNodes: CanvasNode[] = [
+  { id: 'in-view', type: 'text', title: 'in', x: 100, y: 100, width: 200, height: 100 },
+  { id: 'in-margin', type: 'text', title: 'margin', x: 900, y: 100, width: 100, height: 100 },
+  { id: 'far', type: 'text', title: 'far', x: 1500, y: 900, width: 200, height: 100 },
+  { id: 'kept-selected', type: 'text', title: 'selected', x: -500, y: 1400, width: 200, height: 100 },
+  { id: 'partly-out', type: 'text', title: 'partial', x: 760, y: 550, width: 200, height: 100 },
+]
+const straight = { x: 0, y: 0, k: 1 }
+assert.deepEqual(visibleCanvasNodes(cullNodes, straight, { width: 800, height: 600 }, { marginPx: 100 }).map(n => n.id), ['in-view', 'in-margin', 'partly-out'])
+assert.deepEqual(visibleCanvasNodes(cullNodes, straight, { width: 800, height: 600 }, { marginPx: 100, keepIds: new Set(['kept-selected']) }).map(n => n.id), ['in-view', 'in-margin', 'kept-selected', 'partly-out'])
+// Translated + zoomed viewport: screen = world * k + viewport offset. With
+// k=2, x=-200, y=-100 the visible world window is [100,500] × [50,350].
+const zoomed = { x: -200, y: -100, k: 2 }
+assert.deepEqual(visibleCanvasNodes(cullNodes, zoomed, { width: 800, height: 600 }, { marginPx: 0 }).map(n => n.id), ['in-view'])
+// Unmeasured viewport renders everything so the first paint is never empty.
+assert.deepEqual(visibleCanvasNodes(cullNodes, straight, { width: 0, height: 0 }).map(n => n.id), cullNodes.map(n => n.id))
+assert.deepEqual(visibleCanvasNodes(cullNodes, { x: 0, y: 0, k: 0 }, { width: 800, height: 600 }, { marginPx: 0 }).map(n => n.id), ['in-view', 'partly-out'], 'invalid zoom falls back to 1')
 
 console.log('canvas-background.test.ts: all background canvas/config-node tests passed')

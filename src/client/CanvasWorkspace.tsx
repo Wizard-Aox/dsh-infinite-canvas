@@ -16,7 +16,7 @@ import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument
 import type { ImageGenApi } from './api.ts'
 import type { CanvasAgentCommand, CanvasNodeMetadata } from '../protocol.ts'
 import { EDIT_REFERENCE_LIMIT, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
-import { mergeCanvasDocuments } from '../canvas-commands.ts'
+import { mergeCanvasDocuments, visibleCanvasNodes } from '../canvas-commands.ts'
 import { activeImageGenLanguage, errorMessage, tt } from './helpers.ts'
 import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, containRect, cropRaster, drawAnnotation, loadRaster, rectBetween, transparencyRatio } from './image-ops.ts'
 import { PosterEditor } from './PosterEditor.tsx'
@@ -25,6 +25,7 @@ import { compositeMaskedResult } from './image-ops.ts'
 import { ModelPicker, type ModelPickerValue } from './ModelPicker.tsx'
 import { resolveModelChoice } from './model-choice.ts'
 import { ImageManager } from './ImageManager.tsx'
+import { CanvasNodeImage } from './CanvasNodeImage.tsx'
 import type { ImageModelGroup } from './settings-scope.ts'
 import { CanvasFileBody, CanvasFileOverlay, fileKindLabel, fileKindOfAsset, fileSizeLabel } from './CanvasFilePreview.tsx'
 import { DotFieldBackground, DotGridBackground, FaultyTerminalBackground, FloatingLinesBackground, FlowBackground, GalaxyBackground, LiquidEtherBackground, ShapeGridBackground, SilkBackground, WavesBackground } from './CanvasBackgrounds.tsx'
@@ -1618,16 +1619,18 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   documentRef.current = document
   selectedIdsRef.current = selectedIds
 
-  // Mirror the active canvas and selection to the host so Agent tools can act
-  // on what the user is looking at without asking them to describe it. Viewport
-  // pan/zoom updates are debounced; the host only needs the latest snapshot.
+  // Mirror only the active canvas id and selection to the host so Agent tools
+  // can act on what the user is looking at. Background tools work on the host
+  // store, so presence no longer ships the full document on every pan/zoom or
+  // node drag. The empty node lists keep the legacy CanvasDocument wire shape.
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const current = documentRef.current
-      void api.canvasPresence(current === null ? null : { document: current, selectedIds: [...selectedIds] }).catch(() => { /* non-critical mirror */ })
+      const lightDocument: CanvasDocument | null = current === null ? null : { ...current, nodes: [], connections: [] }
+      void api.canvasPresence(lightDocument === null ? null : { document: lightDocument, selectedIds: [...selectedIds] }).catch(() => { /* non-critical mirror */ })
     }, 250)
     return () => window.clearTimeout(timer)
-  }, [api, document, selectedIds])
+  }, [api, document?.id, selectedIds])
 
   // ------------------------------------------------------------ utilities
 
@@ -3276,43 +3279,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     throw new Error(`Unsupported canvas Agent action "${String(command.action)}".`)
   }, [api, createConfigNode, createImageNode, createSketchNode, createTextNode, mutate])
 
-  // Agent tools queue canvas edits on the host; poll them while this canvas is open.
-  useEffect(() => {
-    let disposed = false
-    let timer: number | undefined
-    const seen = new Set<string>()
-    const poll = async (): Promise<void> => {
-      if (disposed) return
-      try {
-        const commands = await api.canvasAgentCommands()
-        for (const command of commands) {
-          if (disposed) return
-          if (seen.has(command.id)) continue
-          seen.add(command.id)
-          if (seen.size > 512) {
-            const first = seen.values().next().value
-            if (first !== undefined) seen.delete(first)
-          }
-          try {
-            const result = applyAgentCommand(command)
-            const updated = documentRef.current
-            if (updated !== null) {
-              await api.canvasPresence({ document: updated, selectedIds: [...selectedIdsRef.current] }).catch(() => { /* non-critical mirror */ })
-            }
-            await api.reportCanvasAgentCommand({ id: command.id, ok: true, result })
-          } catch (caught) {
-            await api.reportCanvasAgentCommand({ id: command.id, ok: false, error: errorMessage(caught) }).catch(() => { /* host timed out */ })
-          }
-        }
-      } catch { /* bridge is best-effort while the plugin reloads */ }
-      if (!disposed) timer = window.setTimeout(() => { void poll() }, 300)
-    }
-    void poll()
-    return () => {
-      disposed = true
-      if (timer !== undefined) window.clearTimeout(timer)
-    }
-  }, [api, applyAgentCommand])
+  // Agent canvas tools now edit the host-persisted CanvasStore directly (and
+  // this page pulls changes by revision), so the old 300 ms browser command
+  // queue poll is intentionally gone. `applyAgentCommand` remains only as an
+  // unused legacy helper for source compatibility with older builds.
 
   const pasteFromClipboard = useCallback(async (position?: Point): Promise<void> => {
     try {
@@ -3454,20 +3424,27 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       try {
         const local = documentRef.current
         if (local !== null && local.id === canvasId) {
-          const server = await api.canvasRead(canvasId)
-          if (disposed || documentRef.current?.id !== canvasId) return
-          if (server.revision > documentRef.current.revision && JSON.stringify(documentRef.current) === syncedRef.current) {
-            const next = normalizeConfigNodeSizes(server)
-            baseDocumentRef.current = next
-            syncedRef.current = JSON.stringify(next)
-            setDocument(next)
-            setSaveState('saved')
-            setSelectedIds(previous => new Set([...previous].filter(id => next.nodes.some(node => node.id === id))))
-            setSelectedConnectionId(previous => previous !== null && next.connections.some(edge => edge.id === previous) ? previous : null)
-            setProjects(previous => {
-              const favorite = previous.find(item => item.id === next.id)?.favorite === true
-              return [summaryOf(next, favorite), ...previous.filter(item => item.id !== next.id)]
-            })
+          // Poll the small canvas index first; only fetch the full page when this
+          // canvas revision actually moved. Large canvases no longer ship their
+          // whole node list over the wire every second while idle.
+          const summaries = await api.canvasList()
+          const remote = summaries.find(item => item.id === canvasId)
+          if (remote !== undefined && remote.revision > local.revision && JSON.stringify(documentRef.current) === syncedRef.current) {
+            const server = await api.canvasRead(canvasId)
+            if (disposed || documentRef.current?.id !== canvasId) return
+            if (server.revision > documentRef.current.revision) {
+              const next = normalizeConfigNodeSizes(server)
+              baseDocumentRef.current = next
+              syncedRef.current = JSON.stringify(next)
+              setDocument(next)
+              setSaveState('saved')
+              setSelectedIds(previous => new Set([...previous].filter(id => next.nodes.some(node => node.id === id))))
+              setSelectedConnectionId(previous => previous !== null && next.connections.some(edge => edge.id === previous) ? previous : null)
+              setProjects(previous => {
+                const favorite = previous.find(item => item.id === next.id)?.favorite === true
+                return [summaryOf(next, favorite), ...previous.filter(item => item.id !== next.id)]
+              })
+            }
           }
         }
       } catch { /* background sync is best-effort; autosave remains authoritative for local edits */ }
@@ -4175,6 +4152,32 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     }
     return related
   }, [document, selectedIds])
+  /**
+   * Only mount nodes intersecting the visible world window (+ a small screen
+   * margin). This keeps DOM, event handlers and image decoders proportional to
+   * what is on screen instead of the total number of items on the canvas.
+   * Selected nodes and transiently active targets (drag/connect/annotation or
+   * open menus) are always kept mounted so an interaction never loses its node.
+   */
+  const renderedNodes = useMemo(() => {
+    if (document === null) return []
+    const keepIds = new Set<string>(selectedIds)
+    if (connecting !== null) {
+      keepIds.add(connecting.nodeId)
+      if (connecting.targetId !== undefined && connecting.targetId !== null) keepIds.add(connecting.targetId)
+    }
+    if (annotateNodeId !== null) keepIds.add(annotateNodeId)
+    if (colorPickerNodeId !== null) keepIds.add(colorPickerNodeId)
+    if (nodeAddMenu !== null) keepIds.add(nodeAddMenu.nodeId)
+    if (skillMenu !== null) keepIds.add(skillMenu.nodeId)
+    if (polishNode !== null) keepIds.add(polishNode.nodeId)
+    if (fileTargetNodeId !== null) keepIds.add(fileTargetNodeId)
+    if (posterTarget !== null) keepIds.add(posterTarget.nodeId)
+    if (maskTargetId !== null) keepIds.add(maskTargetId)
+    if (focusNodeId !== null) keepIds.add(focusNodeId)
+    for (const trace of Object.values(skillRuns)) keepIds.add(trace.nodeId)
+    return visibleCanvasNodes(document.nodes, document.viewport, viewportSize, { marginPx: 200, keepIds })
+  }, [document, viewportSize, selectedIds, connecting, annotateNodeId, colorPickerNodeId, nodeAddMenu, skillMenu, polishNode, fileTargetNodeId, posterTarget, maskTargetId, focusNodeId, skillRuns])
 
   const isSpaceOrCtrl = temporaryPanTool
   const cursorClass = tool === 'pan' || isSpaceOrCtrl ? css.panCursor : css.selectCursor
@@ -4377,7 +4380,14 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
               : isError
                 ? <div className={css.nodeStateError}>{metadata.error ?? tt('canvas.generateFailed')}<button type="button" onClick={() => { void retryGeneration(node) }}>{tt('canvas.retry')}</button></div>
                 : hasImage
-                  ? <img src={asset.url} alt={node.title} title={tt('canvas.preview.doubleClick')} draggable={false} onDragStart={event => event.preventDefault()} />
+                  ? <CanvasNodeImage
+                      url={asset.url}
+                      title={node.title}
+                      previewTitle={tt('canvas.preview.doubleClick')}
+                      worldWidth={node.width}
+                      worldHeight={node.height}
+                      zoom={document?.viewport.k ?? 1}
+                    />
                   : <button type="button" className={css.nodeEmpty} onClick={() => imageFileRef.current?.click()}><ToolbarIcon name="image" /><span>{tt('canvas.emptyImageNode')}</span></button>}
             {hasImage && annotations.length > 0 ? <div className={css.annotationLayer} aria-hidden="true">
               {annotations.map((annotation, index) => <div key={annotation.id} className={css.annotationBox} style={boxStyle(annotation)}>
@@ -4896,7 +4906,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       </div>
       <div className={css.world} style={{ transform: `translate(${document?.viewport.x ?? 0}px, ${document?.viewport.y ?? 0}px) scale(${document?.viewport.k ?? 1})` }}>
         {renderConnections()}
-        {document?.nodes.map(renderNode)}
+        {renderedNodes.map(renderNode)}
         {Object.entries(skillRuns).map(([taskId, trace]) => <SkillRunCard
           key={taskId}
           taskId={taskId}

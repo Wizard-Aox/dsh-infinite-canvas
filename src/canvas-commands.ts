@@ -51,6 +51,32 @@ export function sizeForCanvasAsset(asset: CanvasAssetRef): { width: number; heig
   return { width: Math.max(200, Math.round(IMAGE_NODE_SIZE.height * ratio)), height: IMAGE_NODE_SIZE.height }
 }
 
+/**
+ * Return only the canvas nodes that intersect the visible viewport, expanded
+ * by `marginPx` screen pixels so partly visible / about-to-enter nodes are
+ * already mounted. Pure DOM-free helper used by CanvasWorkspace virtualization.
+ * Kept ids (selection, active drag/connect/annotation targets, menus) are always
+ * returned even when they leave the viewport.
+ */
+export function visibleCanvasNodes(
+  nodes: readonly CanvasNode[],
+  viewport: { x: number; y: number; k: number },
+  viewportSize: { width: number; height: number },
+  options: { marginPx?: number; keepIds?: ReadonlySet<string> } = {},
+): CanvasNode[] {
+  if (viewportSize.width <= 0 || viewportSize.height <= 0) return [...nodes]
+  const k = Number.isFinite(viewport.k) && viewport.k > 0 ? viewport.k : 1
+  const margin = options.marginPx ?? 200
+  const minX = (-viewport.x - margin) / k
+  const maxX = (viewportSize.width - viewport.x + margin) / k
+  const minY = (-viewport.y - margin) / k
+  const maxY = (viewportSize.height - viewport.y + margin) / k
+  const keep = options.keepIds
+  return nodes.filter(node =>
+    keep?.has(node.id) === true
+    || (node.x + node.width >= minX && node.x <= maxX && node.y + node.height >= minY && node.y <= maxY))
+}
+
 /** Node footprint for a generation size ratio such as '1:1' or '16:9'. */
 export function sizeFromRatio(size: string | undefined, spec: { width: number; height: number }): { width: number; height: number } {
   const match = /^(\d+):(\d+)$/.exec((size ?? '').trim())
