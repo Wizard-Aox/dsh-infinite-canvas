@@ -16,6 +16,7 @@ import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument
 import type { ImageGenApi } from './api.ts'
 import type { CanvasAgentCommand, CanvasNodeMetadata } from '../protocol.ts'
 import { EDIT_REFERENCE_LIMIT, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
+import { mergeCanvasDocuments } from '../canvas-commands.ts'
 import { activeImageGenLanguage, errorMessage, tt } from './helpers.ts'
 import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, containRect, cropRaster, drawAnnotation, loadRaster, rectBetween, transparencyRatio } from './image-ops.ts'
 import { PosterEditor } from './PosterEditor.tsx'
@@ -1603,6 +1604,8 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const marqueeRef = useRef<MarqueeState | null>(null)
   const panFrameRef = useRef<number | null>(null)
   const syncedRef = useRef('')
+  /** Last document acknowledged by the host store; base for three-way merges. */
+  const baseDocumentRef = useRef<CanvasDocument | null>(null)
   const processedTasks = useRef(new Set<string>())
   const processedImport = useRef('')
   const localTaskIds = useRef(new Set<string>())
@@ -3380,9 +3383,11 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       const created = list[0] === undefined ? await api.canvasCreate(tt('canvas.untitled')) : null
       const first = created === null ? await api.canvasRead(list[0]!.id) : seedDocument(created)
       if (disposed) return
+      const baseDocument = created ?? first
       setProjects(created === null ? list : [summaryOf(first)])
       setDocument(normalizeConfigNodeSizes(first))
-      syncedRef.current = JSON.stringify(created ?? first)
+      baseDocumentRef.current = baseDocument
+      syncedRef.current = JSON.stringify(baseDocument)
       setSaveState('saved')
     }).catch(caught => { if (!disposed) { setError(caught instanceof Error ? caught.message : String(caught)); setSaveState('error') } })
     return () => { disposed = true }
@@ -3393,17 +3398,21 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const key = JSON.stringify(document)
     if (key === syncedRef.current) return
     setSaveState('saving')
+    const localDocument = document
     const timer = window.setTimeout(() => {
       const saveWithRetry = async (): Promise<CanvasDocument> => {
         try {
-          return await api.canvasSave(document, document.revision)
+          return await api.canvasSave(localDocument, localDocument.revision)
         } catch (caught) {
           // Another window saved the same canvas meanwhile: rebase on the
-          // server revision and retry once so concurrent editing self-heals.
+          // server revision with a three-way merge so background Agent edits
+          // and local UI edits both survive instead of overwriting one side.
           const message = caught instanceof Error ? caught.message : String(caught)
           if (!message.includes('其他窗口')) throw caught
-          const server = await api.canvasRead(document.id)
-          return await api.canvasSave(document, server.revision)
+          const server = await api.canvasRead(localDocument.id)
+          const base = baseDocumentRef.current?.id === localDocument.id ? baseDocumentRef.current : server
+          const merged = mergeCanvasDocuments(base, localDocument, server)
+          return await api.canvasSave(merged, server.revision)
         }
       }
       void saveWithRetry().then(next => {
@@ -3411,10 +3420,14 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         // added nodes. Keep those edits and carry forward only the server revision.
         // Also ignore responses from a canvas the user has already left.
         if (documentRef.current?.id !== next.id) return
+        baseDocumentRef.current = next
         syncedRef.current = JSON.stringify(next)
         setDocument(current => {
           if (current === null || current.id !== next.id) return current
-          return JSON.stringify(current) === key ? next : { ...current, revision: next.revision }
+          if (JSON.stringify(current) === key) return next
+          // A local edit landed while the request was in flight; merge it onto
+          // the acknowledged document rather than dropping either side.
+          return mergeCanvasDocuments(localDocument, current, next)
         })
         setProjects(previous => {
           const favorite = previous.find(item => item.id === next.id)?.favorite === true
@@ -3425,6 +3438,47 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     }, 650)
     return () => window.clearTimeout(timer)
   }, [api, document, saveState])
+
+  // ------------------------------------------------ host background sync
+
+  /** Pull host-side Agent edits made while this page stayed open (or when the
+   *  user returns from chat). Clean local state reloads immediately; dirty state
+   *  waits for the normal autosave conflict path, which three-way merges. */
+  useEffect(() => {
+    const canvasId = document?.id
+    if (canvasId === undefined) return
+    let disposed = false
+    let timer: number | undefined
+    const poll = async (): Promise<void> => {
+      if (disposed) return
+      try {
+        const local = documentRef.current
+        if (local !== null && local.id === canvasId) {
+          const server = await api.canvasRead(canvasId)
+          if (disposed || documentRef.current?.id !== canvasId) return
+          if (server.revision > documentRef.current.revision && JSON.stringify(documentRef.current) === syncedRef.current) {
+            const next = normalizeConfigNodeSizes(server)
+            baseDocumentRef.current = next
+            syncedRef.current = JSON.stringify(next)
+            setDocument(next)
+            setSaveState('saved')
+            setSelectedIds(previous => new Set([...previous].filter(id => next.nodes.some(node => node.id === id))))
+            setSelectedConnectionId(previous => previous !== null && next.connections.some(edge => edge.id === previous) ? previous : null)
+            setProjects(previous => {
+              const favorite = previous.find(item => item.id === next.id)?.favorite === true
+              return [summaryOf(next, favorite), ...previous.filter(item => item.id !== next.id)]
+            })
+          }
+        }
+      } catch { /* background sync is best-effort; autosave remains authoritative for local edits */ }
+      if (!disposed) timer = window.setTimeout(() => { void poll() }, 900)
+    }
+    timer = window.setTimeout(() => { void poll() }, 900)
+    return () => {
+      disposed = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [api, document?.id])
 
   // ---------------------------------------------------------- composer sync
 
@@ -4055,6 +4109,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       const next = seedDocument(created)
       setProjects(previous => [summaryOf(next), ...previous])
       setDocument(next); setSelectedIds(new Set()); setSelectedConnectionId(null)
+      baseDocumentRef.current = created
       syncedRef.current = JSON.stringify(created); setSaveState('saved')
       pastRef.current = []; futureRef.current = []; setHistoryVersion(version => version + 1)
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)) }
@@ -4063,8 +4118,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const selectProject = useCallback(async (id: string): Promise<void> => {
     try {
       const next = await api.canvasRead(id)
-      setDocument(normalizeConfigNodeSizes(next)); setSelectedIds(new Set()); setSelectedConnectionId(null)
-      syncedRef.current = JSON.stringify(next); setSaveState('saved')
+      const normalized = normalizeConfigNodeSizes(next)
+      setDocument(normalized); setSelectedIds(new Set()); setSelectedConnectionId(null)
+      baseDocumentRef.current = normalized
+      syncedRef.current = JSON.stringify(normalized); setSaveState('saved')
       pastRef.current = []; futureRef.current = []; setHistoryVersion(version => version + 1)
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)) }
   }, [api])
@@ -4089,6 +4146,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         const created = await api.canvasCreate(tt('canvas.untitled'))
         const created2 = seedDocument(created)
         setProjects([summaryOf(created2)]); setDocument(created2)
+        baseDocumentRef.current = created
         syncedRef.current = JSON.stringify(created); setSaveState('saved')
       } else {
         setProjects(remaining)

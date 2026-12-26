@@ -11,8 +11,18 @@ import { channelModelSupportsEdit, upstreamEditReferenceLimit } from './edit-ref
 import { ImageGenError } from './engine.ts'
 import type { ImageGenerationRuntime, RuntimeChannel } from './generation-runtime.ts'
 import { detectImageMime } from './image-format.ts'
+import { imageDimensions } from './image-dimensions.ts'
 import type { CanvasPresence } from './canvas-presence.ts'
-import type { CanvasAssetRef, CanvasDocument, CanvasNode, GeneratedImage, GenerationTask } from './protocol.ts'
+import type { CanvasStore } from './canvas-store.ts'
+import { resolveHostCanvasDocument } from './agent-canvas-tools.ts'
+import {
+  applyConfigTaskOutcome,
+  nodeMetadataOf,
+  placeConfigRun,
+  resolveConfigNodeInputs,
+  usableImageAsset,
+} from './canvas-commands.ts'
+import type { CanvasAssetRef, CanvasDocument, CanvasNode, GeneratedImage, GenerationTask, GenerateRequest } from './protocol.ts'
 
 export interface AgentImageToolConfig {
   enabled: boolean
@@ -39,13 +49,18 @@ interface AgentTaskResult {
   message: string
   error?: string
   images: AgentImageRef[]
+  /** canvas_run_config_node provenance / placement details. */
+  canvas_id?: string
+  config_node_id?: string
+  mode?: string
+  reference_count?: number
+  placed_nodes?: Array<{ node_id: string; status: string; title?: string; x: number; y: number; width: number; height: number }>
 }
 
 export interface AgentCanvasContext {
   presence?: CanvasPresence
-  canvas?: {
-    readAsset: (file: string) => Promise<{ data: Buffer; mime: string } | undefined>
-  }
+  /** Host-persisted canvas store (source of truth for background edits). */
+  canvas?: CanvasStore
 }
 
 interface CanvasNodeSummary {
@@ -105,6 +120,26 @@ const taskResultSchema = {
     message: { type: 'string', required: true },
     error: { type: 'string' },
     images: { type: 'array', required: true, items: imageRefSchema },
+    canvas_id: { type: 'string' },
+    config_node_id: { type: 'string' },
+    mode: { type: 'string' },
+    reference_count: { type: 'integer' },
+    placed_nodes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          node_id: { type: 'string', required: true },
+          status: { type: 'string', required: true },
+          title: { type: 'string' },
+          x: { type: 'number', required: true },
+          y: { type: 'number', required: true },
+          width: { type: 'number', required: true },
+          height: { type: 'number', required: true },
+        },
+      },
+    },
   },
 } as const
 
@@ -218,8 +253,8 @@ export function ensureAgentImageConfigured(config: AgentImageToolConfig, channel
   if (!usable) throw new ImageGenError('Image credentials are not configured. Open Settings → Image settings and configure an API channel with a URL and API key, or choose a subscription provider.', 'image-api-not-configured')
 }
 
-/** Resolve a configured image alias and its owning channel. */
-export function resolveAgentImageModel(config: AgentImageToolConfig, requested: unknown): { channel: RuntimeChannel; alias: string; upstream: string } {
+/** Resolve a configured image alias and its owning channel (optionally preferring one channel). */
+export function resolveAgentImageModel(config: AgentImageToolConfig, requested: unknown, requestedChannelId?: string): { channel: RuntimeChannel; alias: string; upstream: string } {
   const entries = config.channels.flatMap(channel => channel.models.map(model => ({ channel, alias: model.alias, upstream: model.id })))
   if (entries.length === 0) {
     throw new ImageGenError('No image models are configured. Open Settings → Image settings and add a channel with at least one model.', 'no-models-configured')
@@ -237,6 +272,10 @@ export function resolveAgentImageModel(config: AgentImageToolConfig, requested: 
     const available = [...new Set(entries.map(entry => entry.alias))].join(', ')
     throw new ImageGenError(`Image model "${wanted}" is not configured in any channel. Choose one of: ${available}.`, 'image-model-not-configured')
   }
+  const inRequested = requestedChannelId === undefined || requestedChannelId === ''
+    ? undefined
+    : hosting.find(entry => entry.channel.id === requestedChannelId)
+  if (inRequested !== undefined) return inRequested
   const preferred = hosting.find(entry => entry.channel.id === config.defaultChannelId)
   return preferred ?? hosting[0]!
 }
@@ -560,6 +599,84 @@ export function registerAgentImageTools(
   }
   const findTask = (id: string): GenerationTask => findAgentImageTask(runtime, id)
   const waitForTask = (id: string, signal: AbortSignal | undefined, timeoutMs?: number): Promise<GenerationTask> => waitForAgentImageTask(runtime, id, signal, timeoutMs)
+  const ensureCanvasStore = (): CanvasStore => {
+    if (canvasContext.canvas === undefined) throw new ImageGenError('Canvas assets are unavailable on this host.', 'canvas-unavailable')
+    return canvasContext.canvas
+  }
+  const resolveConfigModel = (config: AgentImageToolConfig, model: string | undefined, channelId: string | undefined): { channel: RuntimeChannel; alias: string; upstream: string } => {
+    if (channelId !== undefined && channelId !== '') {
+      const channel = config.channels.find(candidate => candidate.id === channelId)
+      if (channel === undefined) throw new ImageGenError(`Channel "${channelId}" from the config node is not configured.`, 'image-channel-not-configured')
+      if (model === undefined || model === '') {
+        const first = channel.models[0]
+        if (first === undefined) throw new ImageGenError(`Channel "${channelId}" has no configured image model.`, 'no-models-configured')
+        return { channel, alias: first.alias, upstream: first.id }
+      }
+      const picked = resolveAgentImageModel(config, model, channelId)
+      if (picked.channel.id !== channelId) throw new ImageGenError(`Image model "${model}" is not configured in channel "${channelId}".`, 'image-model-not-configured')
+      return picked
+    }
+    return resolveAgentImageModel(config, model)
+  }
+  /** Tasks submitted by the host background config-node runner (never browser tasks). */
+  const hostConfigTasks = new Set<string>()
+  const finalizeInFlight = new Map<string, Promise<void>>()
+  const persistTaskAssets = async (store: CanvasStore, task: GenerationTask): Promise<Array<CanvasAssetRef | undefined>> => {
+    const images = task.result?.images ?? []
+    return await Promise.all(images.map(async (image, index): Promise<CanvasAssetRef | undefined> => {
+      try {
+        const bytes = Buffer.from(image.b64, 'base64')
+        const detected = /^image\/(png|jpeg|webp|gif)$/.test(image.mime) ? image.mime : detectImageMime(bytes)
+        if (detected === undefined) return undefined
+        const dimensions = imageDimensions(bytes)
+        return await store.putImage({
+          data: bytes,
+          mime: detected,
+          width: dimensions?.width ?? (typeof image.width === 'number' && image.width >= 1 ? image.width : 1024),
+          height: dimensions?.height ?? (typeof image.height === 'number' && image.height >= 1 ? image.height : 1024),
+          origin: 'generated',
+          originId: task.id,
+          name: `imagegen-${task.id}-${index + 1}.${detected === 'image/jpeg' ? 'jpg' : detected.slice('image/'.length)}`,
+        })
+      } catch {
+        return undefined
+      }
+    }))
+  }
+  /**
+   * Update the placeholder image nodes created by canvas_run_config_node when its
+   * task reaches a terminal state. Mirrors CanvasWorkspace task intake: first N
+   * results fill the N placeholders; extra results append sibling nodes below the
+   * last one, each still connected to the config node. Idempotent: if placeholders
+   * were already finalized (e.g. manually), it is a no-op.
+   */
+  const finalizeConfigTask = (task: GenerationTask): Promise<void> => {
+    if (!isFinalTask(task)) return Promise.resolve()
+    if (!hostConfigTasks.has(task.id)) return Promise.resolve()
+    const existing = finalizeInFlight.get(task.id)
+    if (existing !== undefined) return existing
+    const pending = (async () => {
+      const store = ensureCanvasStore()
+      const canvasId = task.request.canvas?.canvasId
+      if (canvasId === undefined) return
+      const assets = task.status === 'completed' ? await persistTaskAssets(store, task) : []
+      await store.update(canvasId, current => applyConfigTaskOutcome(current, {
+        taskId: task.id,
+        status: task.status as 'completed' | 'failed' | 'cancelled',
+        ...(task.error === undefined ? {} : { error: task.error }),
+        assets,
+      }))
+    })().finally(() => { finalizeInFlight.delete(task.id) })
+    finalizeInFlight.set(task.id, pending)
+    return pending
+  }
+  const unsubscribeQueue = runtime.queue.subscribe(task => {
+    if (!isFinalTask(task)) return
+    if (!hostConfigTasks.has(task.id)) return
+    void finalizeConfigTask(task).catch(error => {
+      console.warn('[canvas_run_config_node] failed to persist task result to canvas:', error instanceof Error ? error.message : String(error))
+    })
+  })
   const disposers = [
     ctx.tools.register(defineTool({
       name: 'canvas_generate_image',
@@ -599,11 +716,13 @@ export function registerAgentImageTools(
     })),
     ctx.tools.register(defineTool({
       name: 'canvas_edit_image',
-      description: 'Edit an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use canvas_get_task explicitly. source_image must be an image reference returned by a completed generation or canvas_get_task; pass that entire object unchanged. Alternatively set source to "canvas_selection" to use the image node the user selected on the infinite canvas. reference_images adds up to thirteen more references for models that accept several; Nano Banana 3 accepts 14 references total on Gemini-native or Images channels (Chat Completions caps at 10), while narrower channels reject requests over their supported limit. Only configured image models are allowed; omit model to use the configured default image model (or the first model when none is configured).',
+      description: 'Edit an image. By default this tool call stays pending until the task reaches a final state; completed images are shown beside this tool call, while the model receives their attachment references, without creating a user message. Set wait_for_completion to false for background mode, then use canvas_get_task explicitly. pass source_image (a reference returned by a completed generation or canvas_get_task unchanged), or source_node_id (an image node id on a host-persisted canvas; works in the background without an open canvas), or source="canvas_selection" (the image node selected in the open infinite canvas, if any). reference_images adds up to thirteen more references for models that accept several. Only configured image models are allowed; omit model to use the configured default image model (or the first model when none is configured).',
       parameters: {
         prompt: { type: 'string', required: true, description: 'How to transform the source image.' },
         source_image: { ...imageRefSchema, description: 'Image reference returned by canvas_get_task. Required unless source is "canvas_selection".' },
-        source: { type: 'string', description: 'Set to "canvas_selection" to edit the first image node currently selected on the infinite canvas.' },
+        source_node_id: { type: 'string', description: 'Id of an image node in a host-persisted canvas to use as the edit source (background-friendly alternative to canvas_selection).' },
+        source: { type: 'string', description: 'Set to "canvas_selection" to edit the first image node currently selected in an open infinite canvas. Requires the canvas page with that selection.' },
+        canvas_id: { type: 'string', description: 'Target canvas for source_node_id / canvas_selection. Defaults to the open canvas or the most recently updated canvas.' },
         reference_images: {
           type: 'array',
           items: imageRefSchema,
@@ -626,14 +745,23 @@ export function registerAgentImageTools(
         const picked = resolveModel(args.model)
         let sourceRef: ImageAttachmentRef
         if (args.source === 'canvas_selection') {
-          const snapshot = requireCanvasPresence(canvasContext)
-          const node = canvasSelectionNodes(snapshot).find(candidate => imageAssetOf(candidate) !== undefined)
-          if (node === undefined) throw new ImageGenError('No image node is selected on the canvas. Select one image node and try again.', 'canvas-selection-empty')
-          sourceRef = await canvasAssetAttachment(ctx, canvasContext, imageAssetOf(node)!)
+          const document = await resolveHostCanvasDocument(ensureCanvasStore(), canvasContext.presence, args.canvas_id)
+          const snapshot = canvasContext.presence?.read()
+          const selected = new Set(snapshot?.document.id === document.id ? snapshot.selectedIds : [])
+          const node = document.nodes.find(candidate => selected.has(candidate.id) && usableImageAsset(candidate) !== undefined)
+          if (node === undefined) throw new ImageGenError('No image node is selected in the open canvas. Select one image node or pass source_node_id / source_image instead.', 'canvas-selection-empty')
+          sourceRef = await canvasAssetAttachment(ctx, canvasContext, usableImageAsset(node)!)
+        } else if (args.source_node_id !== undefined) {
+          const document = await resolveHostCanvasDocument(ensureCanvasStore(), canvasContext.presence, args.canvas_id)
+          const node = document.nodes.find(candidate => candidate.id === args.source_node_id)
+          if (node === undefined) throw new ImageGenError(`Canvas node "${args.source_node_id}" was not found.`, 'source-image-missing')
+          const asset = usableImageAsset(node)
+          if (asset === undefined) throw new ImageGenError(`Canvas node "${args.source_node_id}" is not an image node.`, 'source-image-missing')
+          sourceRef = await canvasAssetAttachment(ctx, canvasContext, asset)
         } else if (args.source_image !== undefined) {
           sourceRef = restoreRef(args.source_image)
         } else {
-          throw new ImageGenError('source_image is required unless source is "canvas_selection".', 'source-image-missing')
+          throw new ImageGenError('source_image, source_node_id or source="canvas_selection" is required.', 'source-image-missing')
         }
         const referenceLimit = upstreamEditReferenceLimit(picked.upstream, picked.channel)
         if ((args.reference_images?.length ?? 0) + 1 > referenceLimit) {
@@ -666,59 +794,170 @@ export function registerAgentImageTools(
       },
     })),
     ctx.tools.register(defineTool({
+      name: 'canvas_run_config_node',
+      description: 'Run a generation-config node in the host-persisted canvas, exactly like the canvas composer, in the background (no open canvas page required). Reads config.metadata (prompt/model/channelId/size/quality/count); if prompt is empty, joins connected non-annotation text nodes; direct incoming image nodes become references in connection order (first = edit base, rest = extra reference images). Submits to the shared generation queue, updates the config node, and by default automatically creates image result nodes to the right of the config node connected config→image (status generating, then success/error as the task finishes, even with wait_for_completion=false via a host queue listener). The config node is authoritative for generation parameters.',
+      parameters: {
+        config_node_id: { type: 'string', required: true, description: 'Id of the config node in the canvas document.' },
+        canvas_id: { type: 'string', description: 'Optional target canvas id; defaults to the open canvas or the most recently updated canvas.' },
+        wait_for_completion: { type: 'boolean', description: 'Wait for the task to finish and return final images/status. Defaults to true; false returns immediately while the host listener still finalizes result nodes in the canvas.' },
+        place_on_canvas: { type: 'boolean', description: 'Automatically create connected image result nodes beside the config node, like the UI composer. Defaults to true.' },
+      },
+      output: {
+        schema: taskResultSchema,
+        render: (_args, value) => renderTaskResult(value),
+        presentationMeta: (_args, value) => imagePresentationMeta(value),
+      },
+      presentResult: presentImageResult,
+      async execute(args, exec) {
+        ensureConfigured()
+        const store = ensureCanvasStore()
+        const config = resolve()
+        const document = await resolveHostCanvasDocument(store, canvasContext.presence, args.canvas_id)
+        let resolved: ReturnType<typeof resolveConfigNodeInputs>
+        try {
+          resolved = resolveConfigNodeInputs(document, args.config_node_id)
+        } catch (error) {
+          throw new ImageGenError(error instanceof Error ? error.message : String(error), 'bad-request')
+        }
+        const configNode = resolved.configNode
+        const picked = resolveConfigModel(config, resolved.model, resolved.channelId)
+        ensureAgentImageConfigured(config, picked.channel)
+        const mode = resolved.referenceNodes.length > 0 ? 'edit' : 'text'
+        const referenceLimit = upstreamEditReferenceLimit(picked.upstream, picked.channel)
+        if (mode === 'edit' && resolved.referenceNodes.length > referenceLimit) {
+          throw new ImageGenError(`当前渠道和模型最多支持 ${referenceLimit} 张参考图（含原图），配置节点连入了 ${resolved.referenceNodes.length} 张`, 'edit-too-many-references')
+        }
+        // Read every connected image before submitting: a missing canvas asset
+        // must fail here, not after the provider has been billed.
+        const referenceUrls: string[] = []
+        for (const node of resolved.referenceNodes) {
+          const asset = usableImageAsset(node)!
+          const found = await store.readAsset(asset.assetId)
+          if (found === undefined) throw new ImageGenError(`Canvas asset "${asset.name ?? asset.assetId}" for node "${node.id}" no longer exists.`, 'canvas-asset-missing')
+          referenceUrls.push(`data:${found.mime};base64,${found.data.toString('base64')}`)
+        }
+        const [baseUrl, ...extraUrls] = referenceUrls
+        const sourceNodeId = mode === 'edit' ? resolved.referenceNodes[0]!.id : configNode.id
+        const request: GenerateRequest = {
+          mode,
+          model: picked.alias,
+          upstream: picked.upstream,
+          channelId: picked.channel.id,
+          channel: picked.channel.name,
+          prompt: resolved.prompt,
+          size: resolved.size,
+          quality: resolved.quality,
+          n: resolved.count,
+          detail: '',
+          ...(baseUrl === undefined ? {} : { image: baseUrl, refName: 'canvas-reference.png' }),
+          ...(extraUrls.length === 0 ? {} : { images: extraUrls }),
+          canvas: { canvasId: document.id, parentNodeId: configNode.id, placement: 'right', sourceNodeId },
+        }
+        const submitted = runtime.queue.submit(request)
+        hostConfigTasks.add(submitted.id)
+        const place = args.place_on_canvas !== false
+        if (place) {
+          await store.update(document.id, current => placeConfigRun(current, configNode.id, {
+            taskId: submitted.id,
+            prompt: resolved.prompt,
+            model: picked.alias,
+            channelId: picked.channel.id,
+            size: resolved.size,
+            quality: resolved.quality,
+            count: resolved.count,
+          }).document)
+          const immediate = runtime.queue.get(submitted.id)
+          if (immediate !== undefined && isFinalTask(immediate)) await finalizeConfigTask(immediate)
+        }
+        let finalTask = runtime.queue.get(submitted.id) ?? submitted
+        if (args.wait_for_completion !== false) {
+          finalTask = await waitForTask(submitted.id, exec.signal, generationWaitTimeout(resolved.quality))
+          if (place) await finalizeConfigTask(finalTask)
+        }
+        const baseResult = await taskResult(finalTask)
+        let placedNodes: NonNullable<AgentTaskResult['placed_nodes']> = []
+        if (place) {
+          const latest = await store.read(document.id)
+          placedNodes = (latest?.nodes ?? [])
+            .filter(node => node.type === 'image' && nodeMetadataOf(node).taskId === submitted.id)
+            .map(node => ({
+              node_id: node.id,
+              status: nodeMetadataOf(node).status ?? 'generating',
+              title: node.title,
+              x: node.x, y: node.y, width: node.width, height: node.height,
+            }))
+        }
+        return {
+          ...baseResult,
+          canvas_id: document.id,
+          config_node_id: configNode.id,
+          mode,
+          reference_count: resolved.referenceNodes.length,
+          placed_nodes: placedNodes,
+          message: `${baseResult.message}${place && placedNodes.length > 0 ? ` Placed ${placedNodes.length} image node(s) next to config node "${configNode.title}".` : ''}`,
+        } satisfies AgentTaskResult
+      },
+    })),
+    ctx.tools.register(defineTool({
       name: 'canvas_state',
-      description: 'Read the currently open infinite canvas: its title, viewport, all nodes (id/type/position/size) and which nodes the user has selected. Use this before acting on a canvas selection so you do not have to ask the user to describe what they selected.',
-      parameters: {},
+      description: 'Read a canvas from the host-persisted store (works in the background even when the canvas page is not open): canvas id, title, revision, viewport, all nodes (id/type/position/size/metadata summary), connections, and selection if the canvas is also open in the UI. Use canvas_id to choose a canvas; otherwise the open canvas or latest updated canvas is used.',
+      parameters: { canvas_id: { type: 'string', description: 'Optional canvas id to read. Defaults to the open canvas or the most recently updated canvas.' } },
       output: {
         schema: canvasStateSchema,
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute() {
-        const snapshot = requireCanvasPresence(canvasContext)
-        const selected = new Set(snapshot.selectedIds)
-        const nodes = snapshot.document.nodes.map(node => canvasNodeSummary(node, selected))
+      async execute(args) {
+        const document = await resolveHostCanvasDocument(ensureCanvasStore(), canvasContext.presence, args.canvas_id)
+        const snapshot = canvasContext.presence?.read()
+        const selected = new Set(snapshot?.document.id === document.id ? snapshot.selectedIds : [])
+        const nodes = document.nodes.map(node => canvasNodeSummary(node, selected))
         const selectedNodes = nodes.filter(node => node.selected)
         return {
-          canvas_id: snapshot.document.id,
-          title: snapshot.document.title,
-          revision: snapshot.document.revision,
-          viewport: snapshot.document.viewport,
+          canvas_id: document.id,
+          title: document.title,
+          revision: document.revision,
+          viewport: document.viewport,
           selected: selectedNodes,
           nodes,
-          connections: snapshot.document.connections.map(edge => ({
+          connections: document.connections.map(edge => ({
             id: edge.id,
             from_node_id: edge.fromNodeId,
             to_node_id: edge.toNodeId,
           })),
-          message: selectedNodes.length === 0
-            ? 'No canvas node is selected.'
-            : `The user has ${selectedNodes.length} canvas node(s) selected.`,
+          message: `Read ${nodes.length} node(s) and ${document.connections.length} connection(s) from host canvas "${document.title}".${selectedNodes.length === 0 ? ' No canvas node is selected in the UI.' : ` The user has ${selectedNodes.length} node(s) selected.`}`,
         } satisfies CanvasStateResult
       },
     })),
     ctx.tools.register(defineTool({
       name: 'canvas_view',
-      description: 'Show the images of the currently selected canvas image node(s) beside this tool call. Use it when the user says “this selected image” and you need to see its pixels. If the selection contains no image node, the result says so instead of guessing.',
-      parameters: {},
+      description: 'Show images of selected canvas image nodes beside this tool call. Works from the host-persisted canvas: pass node_ids to view specific image nodes in the background; when omitted, uses the open UI selection if available. If nothing is selected, ask the user or pass node_ids; never guess.',
+      parameters: {
+        canvas_id: { type: 'string', description: 'Optional target canvas id; defaults to the open canvas or latest updated canvas.' },
+        node_ids: { type: 'array', items: { type: 'string' }, description: 'Optional image node ids to view. Omit to use the current UI selection.' },
+      },
       output: {
         schema: canvasViewSchema,
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
         presentationMeta: (_args, value) => ({ images: value.images }),
       },
       presentResult: presentImageResult,
-      async execute() {
-        const snapshot = requireCanvasPresence(canvasContext)
-        const selected = canvasSelectionNodes(snapshot)
-        const imageNodes = selected.filter(node => imageAssetOf(node) !== undefined)
-        const images = await Promise.all(imageNodes.map(node => canvasAssetAttachment(ctx, canvasContext, imageAssetOf(node)!)))
+      async execute(args) {
+        const document = await resolveHostCanvasDocument(ensureCanvasStore(), canvasContext.presence, args.canvas_id)
+        const snapshot = canvasContext.presence?.read()
+        const selectedIds = args.node_ids !== undefined && args.node_ids.length > 0
+          ? new Set(args.node_ids)
+          : new Set(snapshot?.document.id === document.id ? snapshot.selectedIds : [])
+        const selected = document.nodes.filter(node => selectedIds.has(node.id))
+        const imageNodes = selected.filter(node => usableImageAsset(node) !== undefined)
+        const images = await Promise.all(imageNodes.map(node => canvasAssetAttachment(ctx, canvasContext, usableImageAsset(node)!)))
         return {
-          canvas_id: snapshot.document.id,
-          title: snapshot.document.title,
-          selected: selected.map(node => canvasNodeSummary(node, new Set(snapshot.selectedIds))),
+          canvas_id: document.id,
+          title: document.title,
+          selected: selected.map(node => canvasNodeSummary(node, selectedIds)),
           images: images.map(ref => projectRef(ref, hostPathOf(ctx, ref))),
           message: images.length === 0
-            ? 'The current selection contains no image node. Ask the user to select an image node first.'
-            : `Showing ${images.length} selected canvas image(s).`,
+            ? 'The selection contains no image node. Select one, or pass node_ids to canvas_view.'
+            : `Showing ${images.length} canvas image(s).`,
         } satisfies CanvasViewResult
       },
     })),
@@ -756,6 +995,7 @@ export function registerAgentImageTools(
     })),
   ]
   return () => {
+    unsubscribeQueue()
     for (const dispose of disposers) dispose()
   }
 }

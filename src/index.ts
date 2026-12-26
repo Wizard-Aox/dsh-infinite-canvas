@@ -594,7 +594,7 @@ function guidanceFor(channels: RuntimeChannel[], defaultChannelId: string, defau
   if (!toolsEnabled) {
     return `${IMAGEGEN_GUIDANCE} 当前设置已关闭「工具注入」，你无法调用无限画布的 canvas_* 工具；如用户需要，请让其在「设置 → 无限画布 → 通用」开启工具注入。`
   }
-  const toolGuide = '可用工具（均以 canvas_ 开头）：canvas_state 读取当前打开的画布、节点和选中项；canvas_view 查看选中的图片节点；canvas_add_node 在画布上创建文本/生成配置/图片/草图节点（图片节点可用已完成任务的 task_id 或已有图片节点 source_node_id）；canvas_update_node 修改文本、提示词、模型、尺寸/质量/张数、位置或标题；canvas_connect 连接两个节点搭建生成工作流；canvas_generate_image 用提示词生成图片，canvas_edit_image 编辑图片（source 设为 canvas_selection 时编辑当前选中的图片节点）；canvas_get_task / canvas_cancel_task 查询或取消任务。用户说“这张图/选中图片”时先用 canvas_state 与 canvas_view；要搭生成流时先 canvas_add_node 建文本与配置节点，再 canvas_connect，生成后用 canvas_add_node(type=image, task_id=..., image_index=...) 把结果放回画布。'
+  const toolGuide = '可用工具（均以 canvas_ 开头，全部在宿主持久化文档上后台工作，不需要当前界面停留在无限画布，也不需要打开画布页面；可选 canvas_id 指定画布，省略时用当前打开的画布或最近更新的画布）：canvas_state 读取画布节点、连线、revision 及在线选中项；canvas_view 查看图片节点（可传 node_ids 在后台查看，或省略使用在线选中项）；canvas_add_node 创建文本/生成配置/图片/草图节点（图片可用 task_id、source_node_id 或 local_path）；canvas_update_node 修改标题、位置、宽高、文本、配置节点的提示词/模型/渠道/尺寸/质量/张数；canvas_connect 连接两个节点；canvas_generate_image 用显式提示词生成图片；canvas_edit_image 编辑图片（source_image、在线选中的 canvas_selection，或后台可用的 source_node_id）；canvas_run_config_node 以画布里的生成配置节点为准执行生图/图生图：读取该节点的 prompt/model/channel_id/size/quality/count，自动收集连入的文本节点与图片节点（第一张图作底图，其余作参考图），任务结果默认自动在配置节点右侧创建图片节点并连线；canvas_get_task / canvas_cancel_task 查询或取消任务。要按用户画布配置生成时优先用 canvas_run_config_node；要搭流程时先 canvas_add_node + canvas_connect 建好文本、图片、配置节点再运行。'
   if (channels.length === 0) {
     return `${IMAGEGEN_GUIDANCE} ${toolGuide} 尚未配置任何渠道：请先让用户打开「设置 → 无限画布」添加渠道并填写 API 地址与密钥。`
   }
@@ -1230,6 +1230,7 @@ export function apply(ctx: Context, config?: Config): (() => void) | void {
         }, { presence: canvasPresence, canvas: canvasStore })
         const disposeCanvas = registerCanvasEditingTools(toolCtx, {
           presence: canvasPresence,
+          canvas: canvasStore,
           runtime,
           enabled: () => {
             const live = resolve()

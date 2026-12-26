@@ -465,7 +465,11 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export class CanvasStore {
-  constructor(private readonly root?: string) {}
+  private readonly root?: string
+
+  constructor(root?: string) {
+    this.root = root
+  }
 
   private pagesDir(): string { return path.join(this.root ?? path.join(imageDataRoot(), 'canvas'), 'pages') }
   private assetsDir(): string { return path.join(this.root ?? path.join(imageDataRoot(), 'canvas'), 'assets') }
@@ -549,6 +553,35 @@ export class CanvasStore {
       await this.writeIndex([this.summaryOf(next, favorite), ...projects.filter(item => item.id !== next.id)])
       return next
     })
+  }
+
+  /**
+   * Revision-safe background mutation used by Agent canvas tools. The updater
+   * runs outside the store's serialization lock; if another writer (browser or
+   * Agent) saves in between, the optimistic save fails and the updater is
+   * re-run against the newer document. Updaters must be pure and use `document`
+   * as the only input so a retry is safe.
+   */
+  async update(
+    id: string,
+    updater: (current: CanvasDocument) => CanvasDocument | Promise<CanvasDocument>,
+    options: { attempts?: number } = {},
+  ): Promise<CanvasDocument> {
+    const attempts = Math.max(1, Math.floor(options.attempts ?? 12))
+    let lastConflict: unknown
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const current = await this.read(id)
+      if (current === undefined) throw new Error('画布不存在')
+      const candidate = await updater(current)
+      if (candidate === current) return current
+      try {
+        return await this.save(candidate, current.revision)
+      } catch (error) {
+        if (!(error instanceof CanvasConflictError)) throw error
+        lastConflict = error
+      }
+    }
+    throw lastConflict instanceof Error ? lastConflict : new CanvasConflictError()
   }
 
   async setFavorite(id: string, favorite: boolean): Promise<CanvasSummary[]> {
