@@ -1,5 +1,5 @@
 import { describeModel, familyIdOf, isNanoBanana3 } from './model-catalog.ts'
-import { isModelScopeInference, resolveChannelProtocol, type ChannelConfig } from './protocol.ts'
+import { isModelScopeInference, resolveChannelProtocol, type ChannelConfig, type ImageEditTransport } from './protocol.ts'
 
 /** Nano Banana 3 and the relay alias `nano-banana-pro` share Gemini 3-class inputs. */
 function isNanoBanana3OrPro(model: string): boolean {
@@ -16,16 +16,30 @@ export const EDIT_REFERENCE_TOTAL_BYTES = 30 * 1024 * 1024
 export const MAX_EDIT_REFERENCES = 14
 export const SUBSCRIPTION_EDIT_REFERENCE_LIMIT = 5
 
-type EditChannel = Partial<Pick<ChannelConfig, 'apiUrl' | 'apiUrlFull' | 'protocol' | 'auth' | 'preset' | 'editViaGenerations'>>
+type EditChannel = Partial<Pick<ChannelConfig, 'apiUrl' | 'apiUrlFull' | 'protocol' | 'auth' | 'preset' | 'editViaGenerations' | 'imageEditTransport'>>
+
+/**
+ * Explicit JSON /images/edits layout for API-key channels with a normal base
+ * URL. It takes precedence over the legacy editViaGenerations switch, which
+ * targets a different endpoint. Protocol resolution also keeps this off for
+ * Chat Completions and Gemini-native channels.
+ */
+export function resolvedJsonEditTransport(channel: EditChannel = {}): Exclude<ImageEditTransport, 'auto'> | undefined {
+  if (channel.auth === 'subscription' || channel.apiUrlFull === true
+    || resolveChannelProtocol(channel.apiUrl ?? '', channel.protocol) !== 'images') return undefined
+  if (channel.imageEditTransport === 'json-inline' || channel.imageEditTransport === 'json-url') return channel.imageEditTransport
+  return undefined
+}
 
 /** Only API-key Images channels can opt into the single-image JSON protocol. */
 export function usesJsonGenerationEdits(channel: EditChannel = {}): boolean {
-  return channel.editViaGenerations === true && channel.auth !== 'subscription'
+  return channel.editViaGenerations === true && resolvedJsonEditTransport(channel) === undefined && channel.auth !== 'subscription'
     && resolveChannelProtocol(channel.apiUrl ?? '', channel.protocol) === 'images'
 }
 
 export function channelModelSupportsEdit(model: string, channel: EditChannel = {}): boolean {
   return usesJsonGenerationEdits(channel)
+    || resolvedJsonEditTransport(channel) !== undefined
     || resolveChannelProtocol(channel.apiUrl ?? '', channel.protocol) === 'gemini'
     || describeModel(model).supportsEdit
 }
@@ -44,6 +58,9 @@ export function upstreamEditReferenceLimit(model: string, channel: EditChannel =
       || /^(?:(?:google-)?gemini-)?nano-?banana-?2(?:\.\d+)?(?:[-_.]|$)/.test(id)
       || /^gemini-3(?:\.\d+)?-(?:pro|flash)(?:-lite)?-image(?:[-_.]|$)/.test(id) ? 14 : 3
   }
+  // Adapter ceiling for both explicit JSON layouts. Live probes covered two
+  // references; this does not claim every compatible upstream accepts ten.
+  if (resolvedJsonEditTransport(channel) !== undefined) return EDIT_REFERENCE_LIMIT
   if (usesJsonGenerationEdits(channel)) return 1 // #117 defines one string-valued image, not an array.
   if (channel.preset === 'cloudflare-workers-ai') return 1
   const { family } = describeModel(model)

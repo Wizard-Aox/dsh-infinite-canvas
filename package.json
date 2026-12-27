@@ -101,6 +101,6 @@
     "build": "tsdown",
     "watch": "tsdown --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types tests/stores.test.ts && node --experimental-strip-types tests/agent-presence.test.ts && node --experimental-strip-types tests/canvas-background.test.ts && node --experimental-strip-types tests/model-choice.test.ts && node --experimental-strip-types tests/aspect-ratio.test.ts && node --experimental-strip-types tests/gemini-edit-fallback.test.ts && node --experimental-strip-types tests/canvas-reference.test.ts && node --experimental-strip-types tests/canvas-conversation.test.ts"
+    "test": "node --experimental-strip-types tests/stores.test.ts && node --experimental-strip-types tests/agent-presence.test.ts && node --experimental-strip-types tests/canvas-background.test.ts && node --experimental-strip-types tests/model-choice.test.ts && node --experimental-strip-types tests/aspect-ratio.test.ts && node --experimental-strip-types tests/gemini-edit-fallback.test.ts && node --experimental-strip-types tests/canvas-reference.test.ts && node --experimental-strip-types tests/canvas-conversation.test.ts && node --experimental-strip-types tests/image-edit-transport.test.ts"
   }
 }

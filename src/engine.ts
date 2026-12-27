@@ -8,11 +8,11 @@
  * it directly.
  */
 
-import { isChatCompletionsUrl, isModelScopeInference, resolveChannelProtocol, type ChannelProtocolPreference, type GeneratedImage, type GenerateRequest, type GenerateResult } from './protocol.ts'
+import { isChatCompletionsUrl, isLoopbackUploadHost, isModelScopeInference, isValidReferenceUploadUrl, resolveChannelProtocol, type ChannelProtocolPreference, type GeneratedImage, type GenerateRequest, type GenerateResult, type ImageEditTransport } from './protocol.ts'
 import { detectImageMime } from './image-format.ts'
 import { imageDimensions } from './image-dimensions.ts'
 import { closestGeminiAspectRatio, describeModel, familyIdOf, geminiImageSizeCap, isNanoBanana3, modelFamily, promptCharLimit } from './model-catalog.ts'
-import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, upstreamEditReferenceLimit, usesJsonGenerationEdits } from './edit-reference-policy.ts'
+import { EDIT_REFERENCE_MAX_BYTES, EDIT_REFERENCE_TOTAL_BYTES, resolvedJsonEditTransport, upstreamEditReferenceLimit, usesJsonGenerationEdits } from './edit-reference-policy.ts'
 import { validImageExtraBody, type ImageExtraBody } from './image-extra-body.ts'
 import { bodyByteLength, excerptOf, networkErrorFields, readResponseExcerpt, readResponseText, recordDiagnostic, type DiagnosticPhase } from './diagnostics-store.ts'
 
@@ -26,6 +26,10 @@ export interface UpstreamConfig {
   apiUrlFull?: boolean
   /** Use JSON /images/generations for a one-image edit. */
   editViaGenerations?: boolean
+  /** Explicit JSON /images/edits layout; absent or auto keeps legacy uploads. */
+  imageEditTransport?: ImageEditTransport
+  /** Public reference upload endpoint used by the json-url transport. */
+  referenceUploadUrl?: string
   /** Watermark preference for models that advertise the capability. */
   watermark?: boolean
   /** Prompt expansion preference for models that advertise the capability. */
@@ -190,6 +194,8 @@ function upstreamTimeoutMs(request: GenerateRequest): number {
 
 /** Budget for downloading one result image URL. */
 const IMAGE_FETCH_TIMEOUT_MS = 60_000
+/** A reference upload is a small one-file POST; don't let it use a 4K render budget. */
+const REFERENCE_UPLOAD_TIMEOUT_MS = 120_000
 
 /** Bounds a user-set download budget is clamped to. */
 const MIN_DOWNLOAD_TIMEOUT_MS = 10_000
@@ -463,6 +469,43 @@ function parseDataUrl(dataUrl: string): { mime: string; base64: string } | undef
   return { mime: match[1] ?? 'application/octet-stream', base64: match[3] }
 }
 
+/** Decode one reference from a data URL using the shared edit size ceiling. */
+function decodeEditReference(dataUrl: string): { bytes: Buffer; mime: string; filename: string } {
+  const parsed = parseDataUrl(dataUrl)
+  if (parsed === undefined) throw new ImageGenError('参考图片格式无效', 'edit-image-invalid')
+  let bytes: Buffer
+  try {
+    bytes = Buffer.from(parsed.base64, 'base64')
+  } catch {
+    throw new ImageGenError('参考图片数据无法解码', 'edit-image-invalid')
+  }
+  if (bytes.byteLength > EDIT_REFERENCE_MAX_BYTES) {
+    throw new ImageGenError('参考图片超过 10MB 上限', 'edit-image-too-large')
+  }
+  return { bytes, mime: parsed.mime, filename: `reference.${extensionOf(parsed.mime)}` }
+}
+
+/** Ordered data URLs for primary + additional references. */
+function editReferenceDataUrls(request: GenerateRequest): string[] {
+  return [request.image ?? '', ...(request.images ?? []).filter(img => typeof img === 'string' && img !== '')]
+    .map(dataUrl => dataUrl.trim())
+    .filter(dataUrl => dataUrl !== '')
+}
+
+/** Verified route values are uppercase K tiers; auto uses the probed 1K baseline. */
+function jsonUrlEditResolution(quality: string): string {
+  const tier = quality.trim().toLowerCase()
+  if (tier === '2k') return '2K'
+  if (tier === '4k') return '4K'
+  return '1K'
+}
+
+/** The route requires a ratio; auto uses the probed square baseline. */
+function jsonUrlEditAspectRatio(size: string): string {
+  const ratio = size.trim()
+  return ratio === '' || ratio === 'auto' ? '1:1' : ratio
+}
+
 /** Strip a data: prefix from an upstream b64 payload if a gateway added one. */
 function bareBase64(value: string): string {
   const parsed = parseDataUrl(value)
@@ -504,6 +547,138 @@ function isSameOriginAsApi(value: string, apiUrl: string): boolean {
   }
 }
 
+/** Validate the channel's upload endpoint before sending any reference bytes. */
+function referenceUploadTarget(upstream: UpstreamConfig): string {
+  const raw = upstream.referenceUploadUrl?.trim() ?? ''
+  if (raw === '') {
+    throw new ImageGenError('当前渠道使用「JSON · 公网图片 URL」编辑，但尚未填写参考图上传地址', 'reference-upload-config')
+  }
+  if (!isValidReferenceUploadUrl(raw)) {
+    throw new ImageGenError('参考图上传地址必须是 HTTPS（本机地址可使用 HTTP），且不能包含账号或片段', 'reference-upload-config')
+  }
+  return new URL(raw).toString()
+}
+
+/** Validate the public URL returned by an upload host before giving it to a gateway. */
+function publicReferenceUrl(value: string): URL | undefined {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return undefined
+  }
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackUploadHost(url.hostname))) return undefined
+  return url
+}
+
+/**
+ * Upload one reference using the CoderAPI-compatible image host contract:
+ * POST multipart field `file`, respond with `{ success: true, data: { url } }`.
+ * The returned link is public for its lifetime; callers must disclose that.
+ */
+async function uploadEditReference(
+  reference: { bytes: Buffer; mime: string; filename: string },
+  index: number,
+  total: number,
+  upstream: UpstreamConfig,
+  target: string,
+  request: GenerateRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const form = new FormData()
+  form.append('file', new Blob([reference.bytes], { type: reference.mime }), reference.filename)
+  const budget = requestSignal(signal, REFERENCE_UPLOAD_TIMEOUT_MS)
+  const startedAt = Date.now()
+  const context: AttemptContext = {
+    phase: 'generate',
+    channel: upstream.channelName?.trim() || '默认渠道',
+    model: wireModel(request),
+    mode: 'upload-reference',
+    url: displayUrl(target),
+    method: 'POST',
+    hadAuth: true,
+    requestExcerpt: `上传参考图 ${index + 1}/${total}：${reference.mime}，${reference.bytes.byteLength} bytes`,
+    startedAt,
+  }
+  let response: Response
+  let responseText: string
+  try {
+    response = await fetch(target, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${upstream.apiKey.trim()}`, accept: 'application/json' },
+      body: form,
+      signal: budget.signal,
+    })
+    // Unlike readResponseText (which tolerates a broken body for old callers),
+    // upload failures must surface aborts/cancellations so they are not
+    // misclassified below as a successful HTTP response with malformed JSON.
+    responseText = await response.text()
+  } catch (error) {
+    const network = networkErrorFields(error)
+    const failure = isBudgetTimeout(error)
+      ? new ImageGenError(`参考图上传超时（${Math.round(REFERENCE_UPLOAD_TIMEOUT_MS / 1000)} 秒）`, 'reference-upload-timeout')
+      : signal?.aborted === true
+        ? new ImageGenError('任务已取消', 'cancelled')
+        : new ImageGenError(
+          `无法连接参考图上传服务：${network.detail}${network.errorCode === undefined ? '' : ` [${network.errorCode}]`} · 上传地址 ${displayUrl(target)}`,
+          'reference-upload-unreachable',
+        )
+    recordFailure(context, failure)
+    throw failure
+  } finally {
+    budget.dispose()
+  }
+  let payload: unknown
+  try {
+    payload = JSON.parse(responseText)
+  } catch {
+    const failure = new ImageGenError(`参考图上传服务返回了非 JSON 响应（HTTP ${response.status}）`, 'reference-upload-invalid', response.status)
+    recordFailure(context, failure, { status: response.status, responseBytes: Buffer.byteLength(responseText, 'utf8') })
+    throw failure
+  }
+  if (!response.ok) {
+    const failure = new ImageGenError(`参考图上传失败：${upstreamMessage(payload, response.status)}（HTTP ${response.status} · ${displayUrl(target)}）`, 'reference-upload-rejected', response.status)
+    recordFailure(context, failure, { status: response.status, responseBytes: Buffer.byteLength(responseText, 'utf8') })
+    throw failure
+  }
+  const record = payload !== null && typeof payload === 'object' ? payload as Record<string, unknown> : undefined
+  const data = record?.data !== null && typeof record?.data === 'object' ? record.data as Record<string, unknown> : undefined
+  const rawUrl = typeof data?.url === 'string' ? data.url.trim() : ''
+  const publicUrl = rawUrl === '' ? undefined : publicReferenceUrl(rawUrl)
+  if (record?.success === false || publicUrl === undefined) {
+    const failure = new ImageGenError('参考图上传服务未返回可用的公网图片链接', 'reference-upload-invalid', response.status)
+    recordFailure(context, failure, { status: response.status, responseBytes: Buffer.byteLength(responseText, 'utf8') })
+    throw failure
+  }
+  return publicUrl.toString()
+}
+
+/** Upload every edit reference once, before the parallel single-image calls start. */
+async function preparePublicEditReferences(
+  upstream: UpstreamConfig,
+  request: GenerateRequest,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const target = referenceUploadTarget(upstream)
+  const dataUrls = editReferenceDataUrls(request)
+  if (dataUrls.length === 0) throw new ImageGenError('图生图需要上传参考图片', 'edit-image-missing')
+  const references = dataUrls.map(decodeEditReference).map((reference, index) => {
+    // Use only the bytes' real signature; a declared image/png data URL must
+    // not turn arbitrary content into a file on the public upload host.
+    const mime = detectImageMime(reference.bytes)
+    if (mime === undefined || (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp')) {
+      throw new ImageGenError('公网图片上传仅支持 PNG、JPEG、WebP 参考图', 'reference-upload-format')
+    }
+    return { ...reference, mime, filename: `reference-${index}.${extensionOf(mime)}` }
+  })
+  const urls: string[] = []
+  for (const [index, reference] of references.entries()) {
+    urls.push(await uploadEditReference(reference, index, references.length, upstream, target, request, signal))
+  }
+  return urls
+}
+
 /** Clamp the requested image count into the API-accepted range. */
 function clampCount(n: number): number {
   if (!Number.isFinite(n)) return 1
@@ -530,6 +705,17 @@ function effectiveParams(request: GenerateRequest, upstream: UpstreamConfig): {
   const preferences = {
     ...capabilities.supportsWatermarkToggle && typeof upstream.watermark === 'boolean' ? { watermark: upstream.watermark } : {},
     ...capabilities.supportsPromptExtend && typeof upstream.promptExtend === 'boolean' ? { prompt_extend: upstream.promptExtend } : {},
+  }
+  // The explicitly selected public-URL JSON layout takes route-level
+  // aspect_ratio/resolution (not the usual OpenAI size/quality pair). The
+  // auto choices fall back to the live-verified 1:1 / 1K baseline. Inline JSON
+  // keeps the model's normal params: native 4K accepted size + quality.
+  if (request.mode === 'edit' && resolvedJsonEditTransport(upstream) === 'json-url') {
+    return {
+      model,
+      aspect_ratio: jsonUrlEditAspectRatio(request.size),
+      resolution: jsonUrlEditResolution(request.quality),
+    }
   }
   // SenseNova accepts JSON for both generation and edits; it has no OpenAI
   // quality/detail dials. Use aligned pixels and let the host retain base64.
@@ -1097,9 +1283,11 @@ async function requestOneImage(
   request: GenerateRequest,
   params: ReturnType<typeof effectiveParams>,
   signal?: AbortSignal,
+  preparedImageUrls?: string[],
 ): Promise<GeneratedImage[]> {
   const modelScope = isModelScopeInference(baseUrl)
-  const jsonEdit = request.mode === 'edit' && upstream.editViaGenerations === true
+  const jsonEdit = request.mode === 'edit' && usesJsonGenerationEdits(upstream)
+  const jsonImagesTransport = request.mode === 'edit' ? resolvedJsonEditTransport(upstream) : undefined
   const headers: Record<string, string> = {
     authorization: `Bearer ${upstream.apiKey.trim()}`,
     ...(modelScope ? { 'X-ModelScope-Async-Mode': 'true' } : {}),
@@ -1109,27 +1297,45 @@ async function requestOneImage(
     if (typeof request.image !== 'string' || request.image === '') {
       throw new ImageGenError('图生图需要上传参考图片', 'edit-image-missing')
     }
-    const decodeReference = (dataUrl: string): { bytes: Buffer; mime: string; filename: string } => {
-      const parsed = parseDataUrl(dataUrl)
-      if (parsed === undefined) throw new ImageGenError('参考图片格式无效', 'edit-image-invalid')
-      let bytes: Buffer
-      try {
-        bytes = Buffer.from(parsed.base64, 'base64')
-      } catch {
-        throw new ImageGenError('参考图片数据无法解码', 'edit-image-invalid')
-      }
-      if (bytes.byteLength > EDIT_REFERENCE_MAX_BYTES) {
-        throw new ImageGenError('参考图片超过 10MB 上限', 'edit-image-too-large')
-      }
-      return { bytes, mime: parsed.mime, filename: `reference.${extensionOf(parsed.mime)}` }
-    }
-    const primary = decodeReference(request.image)
+    const primary = decodeEditReference(request.image)
     const extras = (request.images ?? [])
       .filter(img => typeof img === 'string' && img !== '')
-      .map(decodeReference)
-    // Grok Imagine /images/edits takes a JSON image_url object (a base64 data
-    // URI is accepted) instead of OpenAI's multipart form-data upload.
-    if (jsonEdit) {
+      .map(decodeEditReference)
+    if (jsonImagesTransport !== undefined) {
+      // Both explicit layouts keep the /images/edits path. Inline sends the
+      // data URLs directly; public-URL mode sends links uploaded once by
+      // generateImage. `images` is always an array of { image_url } objects.
+      headers['content-type'] = 'application/json'
+      const dataUrls = editReferenceDataUrls(request)
+      let imageUrls: string[]
+      if (jsonImagesTransport === 'json-url') {
+        if (preparedImageUrls === undefined || preparedImageUrls.length !== dataUrls.length) {
+          throw new ImageGenError('参考图的公网链接尚未准备好，请重试任务', 'reference-upload-missing')
+        }
+        imageUrls = preparedImageUrls
+      } else {
+        imageUrls = dataUrls
+      }
+      if (jsonImagesTransport === 'json-inline') {
+        const { model: _model, ...inlineParams } = params
+        payloadBody = {
+          model: params.model,
+          prompt: request.prompt,
+          ...inlineParams,
+          images: imageUrls.map(image_url => ({ image_url })),
+        }
+      } else {
+        payloadBody = {
+          model: params.model,
+          prompt: request.prompt,
+          aspect_ratio: params.aspect_ratio,
+          resolution: params.resolution,
+          images: imageUrls.map(image_url => ({ image_url })),
+        }
+      }
+    } else if (jsonEdit) {
+      // Grok Imagine /images/edits takes a JSON image_url object (a base64 data
+      // URI is accepted) instead of OpenAI's multipart form-data upload.
       headers['content-type'] = 'application/json'
       const imageSize = params.image_size ?? params.size
       payloadBody = {
@@ -1226,14 +1432,14 @@ async function requestOneImage(
   }
 
   const extraBody = upstream.extraBody
-  if (extraBody !== undefined) applyImageExtraBody(payloadBody, extraBody, request, params.model, jsonEdit)
+  if (extraBody !== undefined) applyImageExtraBody(payloadBody, extraBody, request, params.model, jsonEdit || jsonImagesTransport !== undefined)
   const body = payloadBody instanceof FormData ? payloadBody : JSON.stringify(payloadBody)
 
   const budget = requestSignal(signal, upstreamTimeoutMs(request))
   try {
     let response: Response
     // Seedream has no /images/edits endpoint: both modes hit generations.
-    const endpoint = request.mode === 'edit' && !jsonEdit && !isSeedream(params.model)
+    const endpoint = request.mode === 'edit' && !jsonEdit && (jsonImagesTransport !== undefined || !isSeedream(params.model))
       ? '/images/edits'
       : '/images/generations'
     const requestUrl = endpointUrl(upstream, baseUrl, endpoint)
@@ -2142,6 +2348,10 @@ export async function generateImage(upstream: UpstreamConfig, request: GenerateR
   if (upstream.apiKey.trim() === '') throw new ImageGenError('api_key 未配置：请先在「设置 → 生图配置」中填写', 'config-missing')
   const protocol = resolveChannelProtocol(baseUrl, upstream.protocol)
   const jsonEdit = request.mode === 'edit' && usesJsonGenerationEdits(upstream)
+  const explicitJsonEdit = request.mode === 'edit' ? resolvedJsonEditTransport(upstream) : undefined
+  if (request.mask !== undefined && explicitJsonEdit !== undefined) {
+    throw new ImageGenError('当前渠道选择的 JSON 图片编辑方式不支持遮罩；请移除遮罩，或将「图片编辑传输方式」改回自动', 'mask-unsupported')
+  }
   if (request.mask !== undefined && (request.mode !== 'edit' || jsonEdit || protocol === 'chat-completions' || protocol === 'gemini' || ['grok', 'nanobanana', 'seedream', 'sensenova', 'qwen', 'minimax', 'zhipu', 'cloudflare'].includes(modelFamily(wireModel(request))))) {
     throw new ImageGenError('当前模型或渠道协议不支持原生遮罩，请选择支持 images/edits 遮罩的 GPT Image 等 API 模型', 'mask-unsupported')
   }
@@ -2156,13 +2366,13 @@ export async function generateImage(upstream: UpstreamConfig, request: GenerateR
   if (protocol === 'gemini') {
     return finalizeResult(await generateGeminiImages(upstream, baseUrl, request, options.signal), request)
   }
-  if (!jsonEdit && (upstream.preset === 'cloudflare-workers-ai' || modelFamily(wireModel(request)) === 'cloudflare')) {
+  if (!jsonEdit && explicitJsonEdit === undefined && (upstream.preset === 'cloudflare-workers-ai' || modelFamily(wireModel(request)) === 'cloudflare')) {
     return finalizeResult(await generateCloudflareImage(baseUrl, upstream, request, options), request)
   }
   // A complete URL is an explicit escape hatch to the exact provider endpoint:
   // use the generic OpenAI-compatible request shape instead of native family
   // routing or appending another path.
-  if (!jsonEdit && upstream.apiUrlFull !== true) {
+  if (!jsonEdit && explicitJsonEdit === undefined && upstream.apiUrlFull !== true) {
     const model = wireModel(request)
     const namespace = model.includes('/')
     // Keep qualified relay IDs on Images unless the channel is the native provider.
@@ -2186,9 +2396,15 @@ export async function generateImage(upstream: UpstreamConfig, request: GenerateR
   }
   const requestUpstream = extraBody !== undefined && Object.keys(extraBody).length === 0 ? { ...upstream, extraBody: undefined } : upstream
   const params = effectiveParams(request, requestUpstream)
+  // Public-URL edits need a separate upload per reference. Do it once here,
+  // outside the per-output fan-out and transient-retry wrapper, so one task's
+  // N images (or a retry of one image) reuse the same public links.
+  const preparedImageUrls = request.mode === 'edit' && explicitJsonEdit === 'json-url'
+    ? await preparePublicEditReferences(requestUpstream, request, options.signal)
+    : undefined
   const count = effectiveCount(request)
   const settled = await Promise.allSettled(
-    Array.from({ length: count }, () => withTransientRetry(() => requestOneImage(baseUrl, requestUpstream, request, params, options.signal), options.signal)),
+    Array.from({ length: count }, () => withTransientRetry(() => requestOneImage(baseUrl, requestUpstream, request, params, options.signal, preparedImageUrls), options.signal)),
   )
   try {
     return finalizeResult(fanOutResult(settled, count), request)

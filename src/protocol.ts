@@ -32,6 +32,43 @@ export type ChannelProtocol = 'images' | 'chat-completions' | 'gemini'
 /** Stored preference: auto keeps old channels on images unless the URL is explicit. */
 export type ChannelProtocolPreference = 'auto' | ChannelProtocol
 
+/**
+ * How an API-key Images channel sends /images/edits:
+ * - auto: the existing multipart file upload (also the legacy default);
+ * - json-inline: JSON with `images: [{ image_url: data:... }]` (GPT on 原生 4K);
+ * - json-url: upload references first, then JSON with public URLs and the
+ *   gateway's `aspect_ratio` / `resolution` route parameters (Codex 特惠 / image).
+ */
+export type ImageEditTransport = 'auto' | 'json-inline' | 'json-url'
+
+/** Whether a stored value is a supported Images edit transport name. */
+export function isImageEditTransport(value: unknown): value is ImageEditTransport {
+  return value === 'auto' || value === 'json-inline' || value === 'json-url'
+}
+
+/** Loopback HTTP is allowed for local relays/tests; remote upload hosts must use HTTPS. */
+export function isLoopbackUploadHost(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+}
+
+/**
+ * Validate a reference upload endpoint with the same rules as the host
+ * engine: absolute URL, HTTPS (loopback HTTP only for local relays), and no
+ * embedded credentials or fragment. Shared with the settings form for inline
+ * feedback instead of waiting for the first paid edit request to fail.
+ */
+export function isValidReferenceUploadUrl(value: string): boolean {
+  let target: URL
+  try {
+    target = new URL(value.trim())
+  } catch {
+    return false
+  }
+  if (target.username !== '' || target.password !== '' || target.hash !== '') return false
+  return target.protocol === 'https:' || (target.protocol === 'http:' && isLoopbackUploadHost(target.hostname))
+}
+
 /** Whether an endpoint URL explicitly names an OpenAI-compatible chat route. */
 export function isChatCompletionsUrl(value: string): boolean {
   const trimmed = value.trim()
@@ -1300,6 +1337,13 @@ export interface ChannelConfig {
   apiUrlFull: boolean
   /** Send one image-to-image reference as JSON to /images/generations (#117). */
   editViaGenerations?: boolean
+  /** Explicit JSON edit layout for API-key Images channels; absent means auto. */
+  imageEditTransport?: ImageEditTransport
+  /**
+   * Reference-image upload endpoint used by `json-url` edits. Compatible hosts
+   * accept multipart field `file` and return `{ success, data: { url } }`.
+   */
+  referenceUploadUrl?: string
   /**
    * Watermark preference for image models advertising supportsWatermarkToggle.
    * Absent means the provider default (on for Seedream and SenseNova).

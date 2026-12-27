@@ -22,7 +22,7 @@ import { ImageGenApi } from './api.ts'
 import type { ImageGenScope } from './settings-scope.ts'
 import { validImageExtraBody } from '../image-extra-body.ts'
 import { describeModel, isNanoBanana3 } from '../model-catalog.ts'
-import { IMAGE_MODEL_API, PLUGIN_VERSION, PRESETS_API, PROMPT_ENHANCE_API, USAGE_API, CANVAS_SKILL_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, SUBSCRIPTION_PROVIDER_DISPLAY_NAMES, DEFAULT_SUBSCRIPTION_MODELS, EXPERIMENTAL_SUBSCRIPTION_PROVIDERS, isChatCompletionsUrl, isSubscriptionProvider, resolveChannelProtocol, type ModelMapping, type PresetProviderView, type SubscriptionProvider } from '../protocol.ts'
+import { IMAGE_MODEL_API, PLUGIN_VERSION, PRESETS_API, PROMPT_ENHANCE_API, USAGE_API, CANVAS_SKILL_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, SUBSCRIPTION_PROVIDER_DISPLAY_NAMES, DEFAULT_SUBSCRIPTION_MODELS, EXPERIMENTAL_SUBSCRIPTION_PROVIDERS, isChatCompletionsUrl, isSubscriptionProvider, isValidReferenceUploadUrl, resolveChannelProtocol, type ModelMapping, type PresetProviderView, type SubscriptionProvider } from '../protocol.ts'
 import type { ImageGenKey } from './locales.ts'
 import { tt, errorMessage, type TranslateValues } from './helpers.ts'
 import { useImageGenLanguageTick } from './use-language.ts'
@@ -664,7 +664,7 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
     .filter(group => group.models.length > 0)
   const modelAliases = [...new Set(modelGroups.flatMap(group => group.models))]
   const editing = editingId === null ? undefined : channels.find(channel => channel.id === editingId)
-  const readyChannels = channels.filter(channel => state.channels.keySet[channel.id] === true && channel.models.length > 0).length
+  const readyChannels = channels.filter(channel => state.channels.keySet[channel.id] === true && channel.models.length > 0 && !channelTransportMissingUploadUrl(channel)).length
   const totalModels = channels.reduce((total, channel) => total + channel.models.length, 0)
   const channelSummary = channels.length === 0
     ? t('settings.summaryNotConfigured')
@@ -844,7 +844,12 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
                 const keyHeld = state.channels.keySet[channel.id] === true
                 const subscriptionProvider = isSubscriptionProvider(channel.subscription) ? channel.subscription : undefined
                 const subscriptionState = subscriptionProvider === undefined ? undefined : subscriptionStatus[subscriptionProvider]
-                const ready = subscriptionProvider === undefined ? keyHeld && channel.models.length > 0 : subscriptionState?.state === 'logged-in'
+                const channelEditTransport = subscriptionProvider === undefined && channel.apiUrlFull !== true
+                  && resolveChannelProtocol(channel.apiUrl, channel.protocol) === 'images'
+                  ? channel.imageEditTransport
+                  : undefined
+                const missingUploadUrl = channelTransportMissingUploadUrl(channel)
+                const ready = subscriptionProvider === undefined ? keyHeld && channel.models.length > 0 && !missingUploadUrl : subscriptionState?.state === 'logged-in'
                 const isDefault = channel.id === state.channels.defaultChannelId
                 if (confirmDeleteId === channel.id) {
                   return (
@@ -865,6 +870,8 @@ export function ImageGenSettingsSurface(props: ImageGenSettingsSurfaceProps & { 
                           {subscriptionProvider === undefined
                             ? <>{keyHeld ? t('channels.keySet') : t('channels.keyMissing')}{' · '}{channel.models.length > 0 ? t('channels.modelCount', { n: channel.models.length }) : t('channels.noModels')}</>
                             : <>{SUBSCRIPTION_PROVIDER_DISPLAY_NAMES[subscriptionProvider]}{' · '}{subscriptionState?.state === 'logged-in' ? t('settings.subscriptionLoggedIn') : t('settings.subscriptionLoggedOut')}</>}
+                          {channelEditTransport === 'json-inline' ? <>{' · '}{t('channels.transportJsonInlineShort')}</> : null}
+                          {channelEditTransport === 'json-url' ? <>{' · '}{t('channels.transportJsonUrlShort')}{missingUploadUrl ? <>{' · '}{t('channels.uploadUrlMissingShort')}</> : null}</> : null}
                         </span>
                       </span>
                     </button>
@@ -1279,6 +1286,14 @@ function newChannelDraft(preset: PresetProviderView | undefined): ChannelDraft {
   }
 }
 
+/** A saved public-URL edit mode is incomplete until its upload endpoint validates. */
+function channelTransportMissingUploadUrl(channel: ChannelDraft): boolean {
+  return channel.auth !== 'subscription' && channel.apiUrlFull !== true
+    && resolveChannelProtocol(channel.apiUrl, channel.protocol) === 'images'
+    && channel.imageEditTransport === 'json-url'
+    && !isValidReferenceUploadUrl(channel.referenceUploadUrl ?? '')
+}
+
 function addCustomChannel(channels: ChannelDraft[], form: ChannelsFormActions, openEditor: (id: string) => void): void {
   const draft = newChannelDraft(undefined)
   form.setChannels([...channels, draft])
@@ -1401,6 +1416,12 @@ function ChannelEditor(props: {
   const subscription = isSubscriptionProvider(channel.subscription) ? channel.subscription : undefined
   const subscriptionMode = channel.auth === 'subscription' && subscription !== undefined
   const imageProtocol = resolveChannelProtocol(channel.apiUrl, channel.protocol) !== 'chat-completions'
+  const imagesApiProtocol = resolveChannelProtocol(channel.apiUrl, channel.protocol) === 'images'
+  const editTransport = channel.imageEditTransport ?? 'auto'
+  // Explicit transports append /images/edits to the configured base URL.
+  const explicitEditTransportAvailable = imagesApiProtocol && channel.apiUrlFull !== true
+  const uploadUrlInvalid = explicitEditTransportAvailable && editTransport === 'json-url'
+    && !isValidReferenceUploadUrl(channel.referenceUploadUrl ?? '')
   const watermarkModels = imageProtocol ? channel.models.filter(model => describeModel(model.id.trim() || model.alias).supportsWatermarkToggle) : []
   const promptExtendModels = imageProtocol ? channel.models.filter(model => describeModel(model.id.trim() || model.alias).supportsPromptExtend) : []
   const initialExtraBody = channel.extraBody === undefined ? '' : JSON.stringify(channel.extraBody, null, 2)
@@ -1664,7 +1685,45 @@ function ChannelEditor(props: {
           <span>{t('channels.apiUrlFull')}</span>
         </label>
         {channel.apiUrlFull ? <p className={css.fieldHint}>{t('channels.apiUrlFullHint')}</p> : null}
-        {imageProtocol ? <>
+        {explicitEditTransportAvailable ? <>
+          <label className={css.editorField} htmlFor="dsh-imagegen-channel-edit-transport">
+            <span className={css.label}>{t('channels.imageEditTransport')}</span>
+            <Select
+              id="dsh-imagegen-channel-edit-transport"
+              className={css.input}
+              value={editTransport}
+              disabled={!props.writable}
+              onChange={value => { props.onPatch({ imageEditTransport: value === 'auto' ? undefined : value as ChannelDraft['imageEditTransport'] }) }}
+            >
+              <option value="auto">{t('channels.imageEditTransportAuto')}</option>
+              <option value="json-inline">{t('channels.imageEditTransportJsonInline')}</option>
+              <option value="json-url">{t('channels.imageEditTransportJsonUrl')}</option>
+            </Select>
+          </label>
+          <p className={css.fieldHint}>{t('channels.imageEditTransportHint')}</p>
+          {editTransport === 'json-url' ? <>
+            <label className={css.editorField} htmlFor="dsh-imagegen-channel-reference-upload-url">
+              <span className={css.label}>{t('channels.referenceUploadUrl')}</span>
+              <input
+                id="dsh-imagegen-channel-reference-upload-url"
+                className={uploadUrlInvalid ? css.inputInvalid : css.input}
+                type="url"
+                spellCheck={false}
+                value={channel.referenceUploadUrl ?? ''}
+                placeholder="https://your-image-host.example/upload"
+                aria-invalid={uploadUrlInvalid || undefined}
+                aria-describedby={uploadUrlInvalid
+                  ? 'dsh-imagegen-channel-reference-upload-url-error dsh-imagegen-channel-reference-upload-url-hint'
+                  : 'dsh-imagegen-channel-reference-upload-url-hint'}
+                disabled={!props.writable}
+                onChange={event => { props.onPatch({ referenceUploadUrl: event.target.value }) }}
+              />
+            </label>
+            {uploadUrlInvalid ? <p className={css.fieldHint} id="dsh-imagegen-channel-reference-upload-url-error" role="alert">{t('channels.referenceUploadUrlInvalid')}</p> : null}
+            <p className={css.fieldHint} id="dsh-imagegen-channel-reference-upload-url-hint">{t('channels.referenceUploadUrlHint')}</p>
+          </> : null}
+        </> : null}
+        {imageProtocol && (!explicitEditTransportAvailable || editTransport === 'auto') ? <>
           <label className={css.checkboxRow}>
             <input type="checkbox" checked={channel.editViaGenerations === true} disabled={!props.writable} onChange={event => { props.onPatch({ editViaGenerations: event.target.checked }) }} />
             <span>{t('channels.editViaGenerations')}</span>

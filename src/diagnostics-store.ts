@@ -53,6 +53,9 @@ export function redactDiagnosticText(value: string, limit = DIAGNOSTIC_EXCERPT_M
   // Query-string and JSON secrets.
   text = text.replace(/([?&](?:api[_-]?key|key|token|access_token|apikey)=)[^&\s"']+/gi, '$1<redacted>')
   text = text.replace(/("(?:api[_-]?key|key|token|secret|authorization)"\s*:\s*")[^"]*(")/gi, '$1<redacted>$2')
+  // Uploaded reference links may be public/signed URLs. Keep the request shape
+  // (images[] entries) but never copy their access URL into a shareable report.
+  text = text.replace(/("image_url"\s*:\s*")[^"]*(")/gi, '$1<image-url redacted>$2')
   // Inline image data would dominate any excerpt; keep only its shape.
   text = text.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, (match) => {
     const header = match.slice(0, match.indexOf(','))

@@ -25,7 +25,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 // packages at runtime, and this deployment does not resolve them at
 // type-check time either.
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { IMAGEGEN_SETTINGS_NAMESPACE, isChannelProtocolPreference, isSubscriptionProvider, resolveChannelProtocol, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillConfigView, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type ChannelConfig, type ModelMapping } from './protocol.ts'
+import { IMAGEGEN_SETTINGS_NAMESPACE, isChannelProtocolPreference, isImageEditTransport, isSubscriptionProvider, resolveChannelProtocol, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillConfigView, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type ChannelConfig, type ModelMapping } from './protocol.ts'
 import { makeRoutes, type SettingsSeam } from './routes.ts'
 import type { RemoteAccessConnection } from './remote-access.ts'
 import { SubscriptionManager } from './subscription/manager.ts'
@@ -504,6 +504,8 @@ const configSchema = z.object({
     apiUrl: z.string().default(''),
     apiUrlFull: z.boolean().default(false),
     editViaGenerations: z.boolean().default(false),
+    imageEditTransport: z.union([z.const('auto'), z.const('json-inline'), z.const('json-url')]).default('auto'),
+    referenceUploadUrl: z.string().default(''),
     // Only models advertising the capability receive these preferences.
     watermark: z.boolean().default(true),
     promptExtend: z.boolean().default(true),
@@ -638,6 +640,8 @@ function normalizeChannels(value: unknown): ChannelConfig[] {
       apiUrl: typeof raw.apiUrl === 'string' ? raw.apiUrl.trim() : '',
       apiUrlFull: raw.apiUrlFull === true,
       ...(raw.editViaGenerations === true ? { editViaGenerations: true } : {}),
+      ...(isImageEditTransport(raw.imageEditTransport) && raw.imageEditTransport !== 'auto' ? { imageEditTransport: raw.imageEditTransport } : {}),
+      ...(typeof raw.referenceUploadUrl === 'string' && raw.referenceUploadUrl.trim() !== '' ? { referenceUploadUrl: raw.referenceUploadUrl.trim() } : {}),
       ...raw.watermark === false ? { watermark: false } : {},
       ...raw.promptExtend === false ? { promptExtend: false } : {},
       ...(raw.extraBody === undefined ? {} : { extraBody: raw.extraBody as ChannelConfig['extraBody'] }),
