@@ -94,6 +94,26 @@ interface ComposerBoxSize {
   width: number
   height: number
 }
+type ComposerResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+interface ComposerResizeState {
+  direction: ComposerResizeDirection
+  pointerId: number
+  startX: number
+  startY: number
+  startLeft: number
+  startTop: number
+  startWidth: number
+  startHeight: number
+  minLeft: number
+  maxRight: number
+  minTop: number
+  maxBottom: number
+  chromeHeight: number
+  lastLeft: number
+  lastTop: number
+  lastWidth: number
+  lastHeight: number
+}
 const COMPOSER_BOX_STORAGE_KEY = 'dsh-imagegen:canvas-composer-box'
 const COMPOSER_BOX_DEFAULT: ComposerBoxSize = { width: 560, height: 76 }
 const COMPOSER_BOX_MIN_WIDTH = 360
@@ -1660,19 +1680,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const composerTargetRef = useRef<string | null>(null)
   const composerBoxRef = useRef<HTMLDivElement | null>(null)
   const composerPromptRef = useRef<HTMLTextAreaElement | null>(null)
-  const composerResizeRef = useRef<{
-    startX: number
-    startY: number
-    startWidth: number
-    startHeight: number
-    lastWidth: number
-    lastHeight: number
-    maxWidth: number
-    maxHeight: number
-  } | null>(null)
+  const composerResizeRef = useRef<ComposerResizeState | null>(null)
   /** Left edge pinned during/after a manual resize so the panel grows from the
    *  right instead of jumping back to a centered position on release. */
-  const composerLeftOverrideRef = useRef<{ signature: string; left: number } | null>(null)
+  const composerLeftOverrideRef = useRef<{ signature: string; left: number; top: number } | null>(null)
   const composerAnchorSignatureRef = useRef('')
 
   documentRef.current = document
@@ -4736,53 +4747,99 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     </svg>
   }
 
-  /** Drag-resize the floating prompt composer. During the drag only inline
-   *  width/height styles are touched (no React re-render of the whole canvas);
-   *  the final size is committed and persisted on pointer-up. */
-  const beginComposerResize = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+  /** Windows-frame style resize: drag any edge or corner of the floating
+   *  prompt composer. The opposite edge stays fixed; only inline styles are
+   *  touched during a drag (no React re-render of the whole canvas), and the
+   *  final size is committed and persisted on pointer-up. */
+  const beginComposerResize = (event: ReactPointerEvent<HTMLDivElement>, direction: ComposerResizeDirection): void => {
     if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
     const box = composerBoxRef.current
-    if (box === null) return
+    const textarea = composerPromptRef.current
+    if (box === null || textarea === null) return
     const rect = box.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
-    const textareaHeight = composerPromptRef.current?.getBoundingClientRect().height ?? composerBox.height
-    const maxWidth = Math.min(COMPOSER_BOX_MAX_WIDTH, Math.max(COMPOSER_BOX_MIN_WIDTH, window.innerWidth - Math.max(0, rect.left) - 8))
-    const maxHeight = Math.min(COMPOSER_BOX_MAX_HEIGHT, Math.max(COMPOSER_BOX_MIN_HEIGHT, window.innerHeight - Math.max(0, rect.top) - 8))
-    composerResizeRef.current = {
-      startX: event.clientX, startY: event.clientY,
-      startWidth: rect.width, startHeight: textareaHeight,
-      lastWidth: rect.width, lastHeight: textareaHeight,
-      maxWidth, maxHeight,
-    }
+    const textareaHeight = textarea.getBoundingClientRect().height
+    const viewportRect = viewportRef.current?.getBoundingClientRect()
+    const parentRect = (box.offsetParent as HTMLElement | null)?.getBoundingClientRect()
+    const parentLeft = parentRect?.left ?? 0
+    const parentTop = parentRect?.top ?? 0
+    const viewportLeft = (viewportRect?.left ?? 0) - parentLeft
+    const viewportTop = (viewportRect?.top ?? 0) - parentTop
+    const viewportRight = (viewportRect?.right ?? window.innerWidth) - parentLeft
+    const viewportBottom = (viewportRect?.bottom ?? window.innerHeight) - parentTop
     const parsedLeft = Number.parseFloat(box.style.left)
-    composerLeftOverrideRef.current = {
-      signature: composerAnchorSignatureRef.current,
-      left: Number.isFinite(parsedLeft) ? parsedLeft : rect.left,
+    const parsedTop = Number.parseFloat(box.style.top)
+    const startLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left - parentLeft
+    const startTop = Number.isFinite(parsedTop) ? parsedTop : rect.top - parentTop
+    composerResizeRef.current = {
+      direction,
+      pointerId: event.pointerId,
+      startX: event.clientX, startY: event.clientY,
+      startLeft, startTop, startWidth: rect.width, startHeight: textareaHeight,
+      minLeft: viewportLeft + 8, maxRight: viewportRight - 8,
+      minTop: viewportTop + 8, maxBottom: viewportBottom - 8,
+      chromeHeight: Math.max(0, rect.height - textareaHeight),
+      lastLeft: startLeft, lastTop: startTop, lastWidth: rect.width, lastHeight: textareaHeight,
     }
+    composerLeftOverrideRef.current = { signature: composerAnchorSignatureRef.current, left: startLeft, top: startTop }
+    box.dataset.resizing = direction
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
   }
 
-  const moveComposerResize = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+  const moveComposerResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const resize = composerResizeRef.current
     if (resize === null) return
     event.preventDefault()
     event.stopPropagation()
-    const width = Math.round(clampComposerValue(resize.startWidth + event.clientX - resize.startX, COMPOSER_BOX_MIN_WIDTH, resize.maxWidth))
-    const height = Math.round(clampComposerValue(resize.startHeight + event.clientY - resize.startY, COMPOSER_BOX_MIN_HEIGHT, resize.maxHeight))
-    if (width === resize.lastWidth && height === resize.lastHeight) return
+    const dx = event.clientX - resize.startX
+    const dy = event.clientY - resize.startY
+    const { direction } = resize
+    const east = direction.includes('e')
+    const west = direction.includes('w')
+    const north = direction.includes('n')
+    const south = direction.includes('s')
+    let left = resize.startLeft
+    let top = resize.startTop
+    let width = Math.round(resize.startWidth)
+    let height = Math.round(resize.startHeight)
+    if (east || west) {
+      const rightEdge = resize.startLeft + resize.startWidth
+      const maxWidth = Math.min(COMPOSER_BOX_MAX_WIDTH, Math.max(COMPOSER_BOX_MIN_WIDTH, east ? resize.maxRight - resize.startLeft : rightEdge - resize.minLeft))
+      width = Math.round(clampComposerValue(east ? resize.startWidth + dx : resize.startWidth - dx, COMPOSER_BOX_MIN_WIDTH, maxWidth))
+      if (west) left = Math.round(rightEdge) - width
+    }
+    if (north || south) {
+      const bottomEdge = resize.startTop + resize.startHeight + resize.chromeHeight
+      const maxHeight = Math.min(COMPOSER_BOX_MAX_HEIGHT, Math.max(COMPOSER_BOX_MIN_HEIGHT, (south ? resize.maxBottom - resize.startTop : bottomEdge - resize.minTop) - resize.chromeHeight))
+      height = Math.round(clampComposerValue(south ? resize.startHeight + dy : resize.startHeight - dy, COMPOSER_BOX_MIN_HEIGHT, maxHeight))
+      if (north) top = Math.round(resize.startTop + resize.startHeight) - height
+    }
+    if (left === resize.lastLeft && top === resize.lastTop && width === resize.lastWidth && height === resize.lastHeight) return
+    resize.lastLeft = left
+    resize.lastTop = top
     resize.lastWidth = width
     resize.lastHeight = height
-    // Direct DOM sizing keeps the drag smooth even on a canvas with 100+ nodes.
-    if (composerBoxRef.current !== null) composerBoxRef.current.style.width = `${width}px`
+    const box = composerBoxRef.current
+    if (box !== null) {
+      box.style.left = `${left}px`
+      box.style.top = `${top}px`
+      box.style.width = `${width}px`
+    }
     if (composerPromptRef.current !== null) composerPromptRef.current.style.height = `${height}px`
+    const override = composerLeftOverrideRef.current
+    if (override !== null && override.signature === composerAnchorSignatureRef.current) {
+      override.left = left
+      override.top = top
+    }
   }
 
-  const finishComposerResize = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+  const finishComposerResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const resize = composerResizeRef.current
     if (resize === null) return
     composerResizeRef.current = null
+    if (composerBoxRef.current !== null) delete composerBoxRef.current.dataset.resizing
     try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* already released */ }
     const next: ComposerBoxSize = {
       width: Math.round(clampComposerValue(resize.lastWidth, COMPOSER_BOX_MIN_WIDTH, COMPOSER_BOX_MAX_WIDTH)),
@@ -4792,7 +4849,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     setComposerBox(next)
   }
 
-  const resetComposerResize = (event: React.MouseEvent<HTMLButtonElement>): void => {
+  const resetComposerResize = (event: React.MouseEvent<HTMLDivElement>): void => {
     event.preventDefault()
     event.stopPropagation()
     composerLeftOverrideRef.current = null
@@ -4820,9 +4877,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const anchorSignature = `${composerTarget.id}|${Math.round(centerX)}|${Math.round(belowY)}|${availableWidth}|${availableHeight}`
     composerAnchorSignatureRef.current = anchorSignature
     const naturalLeft = clampedX - halfWidth
-    const leftOverride = composerLeftOverrideRef.current
-    const composerLeft = leftOverride !== null && leftOverride.signature === anchorSignature
-      ? clampComposerValue(leftOverride.left, 8, Math.max(8, availableWidth - effectiveWidth - 8))
+    const positionOverride = composerLeftOverrideRef.current
+    const hasPositionOverride = positionOverride !== null && positionOverride.signature === anchorSignature
+    const composerLeft = hasPositionOverride
+      ? clampComposerValue(positionOverride.left, 8, Math.max(8, availableWidth - effectiveWidth - 8))
       : naturalLeft
     const estimatedPanelHeight = effectiveHeight + 64 + (linkedCount > 0 ? 30 : 0) + (effectiveWidth < 540 ? 36 : 0)
     const anchorTopY = topOffset + document.viewport.y + composerTarget.y * k
@@ -4831,7 +4889,14 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       top = Math.max(topOffset + 8, anchorTopY - estimatedPanelHeight - 14)
     }
     top = Math.min(top, Math.max(topOffset + 8, availableHeight + topOffset - estimatedPanelHeight - 8))
-    return <div ref={composerBoxRef} className={css.composer} data-canvas-no-zoom="" style={{ left: composerLeft, top, width: effectiveWidth }}>
+    const composerTop = hasPositionOverride ? positionOverride.top : top
+    const resizeHandles: Array<[ComposerResizeDirection, string]> = [
+      ['n', css.composerHandleN], ['s', css.composerHandleS],
+      ['e', css.composerHandleE], ['w', css.composerHandleW],
+      ['ne', css.composerHandleNE], ['nw', css.composerHandleNW],
+      ['se', css.composerHandleSE], ['sw', css.composerHandleSW],
+    ]
+    return <div ref={composerBoxRef} className={css.composer} data-canvas-no-zoom="" style={{ left: composerLeft, top: composerTop, width: effectiveWidth }}>
       <textarea
         ref={composerPromptRef}
         className={css.composerPrompt}
@@ -4924,17 +4989,17 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           onClick={() => { void submitComposer(composerTarget) }}
         >{composerBusy ? <span className={css.nodeSpinner} aria-hidden="true" /> : <ToolbarIcon name="send" />}</button>
       </div>
-      <button
-        type="button"
-        className={css.composerResize}
-        aria-label={tt('canvas.composerResize')}
+      {resizeHandles.map(([direction, className]) => <div
+        key={direction}
+        className={`${css.composerHandle} ${className}`}
+        data-composer-resize={direction}
         title={tt('canvas.composerResizeHint')}
-        onPointerDown={beginComposerResize}
+        onPointerDown={event => beginComposerResize(event, direction)}
         onPointerMove={moveComposerResize}
         onPointerUp={finishComposerResize}
         onPointerCancel={finishComposerResize}
         onDoubleClick={resetComposerResize}
-      ><Maximize2 size={13} strokeWidth={2} aria-hidden="true" /></button>
+      />)}
     </div>
   }
 
