@@ -1252,8 +1252,9 @@
 .composerSend:disabled { opacity: 0.35; cursor: not-allowed; }
 
 /* Windows-frame style resize zones along all four edges and corners. They are
- * transparent hit targets: hover shows the matching resize cursor, and the
- * border highlights while dragging. Double-click any zone resets the size. */
+ * thin transparent hit targets (4px edges, 9px corners): hover only changes
+ * the cursor, so the border never looks thicker; while dragging the 1px border
+ * tint is the only visual feedback. */
 .composerHandle {
   position: absolute;
   z-index: 3;
@@ -1261,18 +1262,14 @@
   background: transparent;
 }
 
-.composerHandleN { top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
-.composerHandleS { bottom: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
-.composerHandleE { top: 10px; bottom: 10px; right: 0; width: 6px; cursor: ew-resize; }
-.composerHandleW { top: 10px; bottom: 10px; left: 0; width: 6px; cursor: ew-resize; }
-.composerHandleNE { top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize; z-index: 4; }
-.composerHandleNW { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; z-index: 4; }
-.composerHandleSE { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; z-index: 4; }
-.composerHandleSW { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; z-index: 4; }
-
-.composerHandle:hover {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 28%, transparent);
-}
+.composerHandleN { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.composerHandleS { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.composerHandleE { top: 8px; bottom: 8px; right: 0; width: 4px; cursor: ew-resize; }
+.composerHandleW { top: 8px; bottom: 8px; left: 0; width: 4px; cursor: ew-resize; }
+.composerHandleNE { top: 0; right: 0; width: 9px; height: 9px; cursor: nesw-resize; z-index: 4; }
+.composerHandleNW { top: 0; left: 0; width: 9px; height: 9px; cursor: nwse-resize; z-index: 4; }
+.composerHandleSE { bottom: 0; right: 0; width: 9px; height: 9px; cursor: nwse-resize; z-index: 4; }
+.composerHandleSW { bottom: 0; left: 0; width: 9px; height: 9px; cursor: nesw-resize; z-index: 4; }
 
 .composer[data-resizing] {
   border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, var(--dsw-alias-border-l1));

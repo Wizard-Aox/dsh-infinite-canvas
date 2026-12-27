@@ -20,6 +20,7 @@ import { tt } from './helpers.ts'
 import { openImageGenConfig } from './config-entry.tsx'
 import css from './canvas-main.module.css'
 import { getInfiniteCanvasRuntime } from './canvas-runtime.ts'
+import type { CanvasConversationBridge } from './canvas-conversation.ts'
 
 type SubscriptionChannelState = 'logged-in' | 'logged-out' | 'unknown'
 
@@ -171,10 +172,10 @@ export function CanvasOnlyPanel(): React.JSX.Element {
   if (runtime === undefined) {
     return <div className={css.loading} role="status">{tt('canvas.loading')}</div>
   }
-  return <CanvasRuntimeHost api={runtime.api} scope={runtime.scope} />
+  return <CanvasRuntimeHost api={runtime.api} scope={runtime.scope} conversation={runtime.conversation} />
 }
 
-function CanvasRuntimeHost({ api, scope }: { api: ImageGenApi; scope: ImageGenScope }): React.JSX.Element {
+function CanvasRuntimeHost({ api, scope, conversation }: { api: ImageGenApi; scope: ImageGenScope; conversation: CanvasConversationBridge }): React.JSX.Element {
   useImageGenLanguageTick()
   const config = useConfig(scope)
   useSecretVersion(scope)
@@ -270,6 +271,7 @@ function CanvasRuntimeHost({ api, scope }: { api: ImageGenApi; scope: ImageGenSc
     <div className={css.root} data-dsh-infinite-canvas-main="">
       <CanvasWorkspace
         api={api}
+        conversation={conversation}
         modelGroups={modelGroups}
         defaultChannelId={defaultChannelId}
         defaultModel={defaultModel}

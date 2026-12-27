@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { createPortal } from 'react-dom'
 import {
   Bold, ChevronDown, Copy, Download, Eraser, FileText as FileTextIcon, FolderX, Hand, Image as ImageIcon,
-  Layers, Map as MapIcon, Maximize, Maximize2, MousePointer2, Palette, Pencil, PencilLine, Plus, Redo2, Scissors, SendHorizonal, Sparkles, Star,
+  Layers, Map as MapIcon, Maximize, Maximize2, MessageSquare, MousePointer2, Palette, Pencil, PencilLine, Plus, Redo2, Scissors, SendHorizonal, Sparkles, Star,
   SquareDashedMousePointer, Trash2, Type, Undo2, Upload, Wand2, Wallpaper, X,
 } from 'lucide-react'
 import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument, CanvasFileKind, CanvasLayerInfo, CanvasLayerPlanItem, CanvasNode, CanvasRect, CanvasSkillConfigApplyResult, CanvasSkillConfigField, CanvasSkillConfigSaveResult, CanvasSkillConfigStep, CanvasSkillConfigView, CanvasSkillDescriptor, CanvasSkillLibrary, CanvasSkillOutput, CanvasSkillRunRequest, CanvasSkillTask, CanvasSketchStroke, GenerateRequest, GenerationTask, HistoryEntry } from '../protocol.ts'
@@ -30,6 +30,8 @@ import type { ImageModelGroup } from './settings-scope.ts'
 import { CanvasFileBody, CanvasFileOverlay, fileKindLabel, fileKindOfAsset, fileSizeLabel } from './CanvasFilePreview.tsx'
 import { DotFieldBackground, DotGridBackground, FaultyTerminalBackground, FloatingLinesBackground, FlowBackground, GalaxyBackground, LiquidEtherBackground, ShapeGridBackground, SilkBackground, WavesBackground } from './CanvasBackgrounds.tsx'
 import { Select } from './Select.tsx'
+import { CanvasConversationPicker, type CanvasReferenceTarget } from './CanvasConversationPicker.tsx'
+import type { CanvasConversationBridge } from './canvas-conversation.ts'
 import css from './canvas-workspace.module.css'
 
 type CanvasTool = 'select' | 'pan'
@@ -88,8 +90,7 @@ function readMinimapOpen(): boolean {
 }
 
 /** Persisted size of the floating prompt composer (textarea width/height).
- *  Users can drag the bottom-right grip to enlarge long prompts; double-click
- *  resets to the defaults. */
+ *  Users resize it by dragging the composer's edges or corners. */
 interface ComposerBoxSize {
   width: number
   height: number
@@ -98,6 +99,7 @@ type ComposerResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 interface ComposerResizeState {
   direction: ComposerResizeDirection
   pointerId: number
+  moved: boolean
   startX: number
   startY: number
   startLeft: number
@@ -120,6 +122,9 @@ const COMPOSER_BOX_MIN_WIDTH = 360
 const COMPOSER_BOX_MIN_HEIGHT = 38
 const COMPOSER_BOX_MAX_WIDTH = 1200
 const COMPOSER_BOX_MAX_HEIGHT = 760
+/** Pointer jitter below this distance is treated as a plain click: no resize,
+ *  no state update and no persisted size change. */
+const COMPOSER_RESIZE_THRESHOLD = 3
 
 function clampComposerValue(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -165,6 +170,8 @@ function referenceOrderLabel(index: number): string {
 
 interface CanvasWorkspaceProps {
   api: ImageGenApi
+  /** Native DSH conversation bridge used by "引用到对话". */
+  conversation: CanvasConversationBridge
   modelGroups: ImageModelGroup[]
   defaultChannelId?: string
   /** Configured default image model; used when no explicit model is remembered. */
@@ -550,7 +557,7 @@ function rasterizeSketch(strokes: CanvasSketchStroke[], boardWidth: number, boar
   return { dataUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height }
 }
 
-type ToolbarIconName = 'new' | 'rename' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled'
+type ToolbarIconName = 'new' | 'rename' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled' | 'chat'
 
 /** Lucide icons (stroke matches the DSH line style); one shared component so
  *  every dock/toolbar icon comes from the same well-drawn set. */
@@ -588,6 +595,7 @@ function ToolbarIcon({ name, size = 16 }: { name: ToolbarIconName; size?: number
     case 'expand': return <Maximize2 {...common} />
     case 'favorite': return <Star {...common} />
     case 'favoriteFilled': return <Star {...common} fill="currentColor" />
+    case 'chat': return <MessageSquare {...common} />
   }
 }
 
@@ -1454,7 +1462,7 @@ function ComposerSelect(props: {
 }
 
 export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element {
-  const { api, modelGroups, defaultChannelId, defaultModel, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings } = props
+  const { api, conversation, modelGroups, defaultChannelId, defaultModel, connected, connectedChannelIds, referenceLimitFor, promptReady = connected, history, gallery, tasks, importRequest, onImportRequestHandled, onOpenSettings } = props
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [document, setDocument] = useState<CanvasDocument | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -1466,6 +1474,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const [marquee, setMarquee] = useState<MarqueeState | null>(null)
   const [connecting, setConnecting] = useState<ConnectState | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [referenceTarget, setReferenceTarget] = useState<CanvasReferenceTarget | null>(null)
   const [createMenu, setCreateMenu] = useState<{ screen: Point; world: Point } | null>(null)
   const [nodeAddMenu, setNodeAddMenu] = useState<{ nodeId: string; nodeType: CanvasNode['type']; screen: Point } | null>(null)
   const [minimapOpen, setMinimapOpen] = useState(readMinimapOpen)
@@ -1681,9 +1690,9 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const composerBoxRef = useRef<HTMLDivElement | null>(null)
   const composerPromptRef = useRef<HTMLTextAreaElement | null>(null)
   const composerResizeRef = useRef<ComposerResizeState | null>(null)
-  /** Left edge pinned during/after a manual resize so the panel grows from the
-   *  right instead of jumping back to a centered position on release. */
-  const composerLeftOverrideRef = useRef<{ signature: string; left: number; top: number } | null>(null)
+  /** Geometry pinned during/after a manual resize so the panel resizes from the
+   *  dragged edge instead of jumping back to a centered position on release. */
+  const composerLeftOverrideRef = useRef<{ signature: string; left: number; top: number; width: number; height: number } | null>(null)
   const composerAnchorSignatureRef = useRef('')
 
   documentRef.current = document
@@ -4750,7 +4759,9 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   /** Windows-frame style resize: drag any edge or corner of the floating
    *  prompt composer. The opposite edge stays fixed; only inline styles are
    *  touched during a drag (no React re-render of the whole canvas), and the
-   *  final size is committed and persisted on pointer-up. */
+   *  final size is committed and persisted on pointer-up. A plain border click
+   *  (or sub-threshold jitter) must be a true no-op: no DOM change, no state
+   *  update and no localStorage write. */
   const beginComposerResize = (event: ReactPointerEvent<HTMLDivElement>, direction: ComposerResizeDirection): void => {
     if (event.button !== 0) return
     event.preventDefault()
@@ -4761,30 +4772,36 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const rect = box.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
     const textareaHeight = textarea.getBoundingClientRect().height
+    const parsedLeft = Number.parseFloat(box.style.left)
+    const parsedTop = Number.parseFloat(box.style.top)
+    const parsedWidth = Number.parseFloat(box.style.width)
+    const parsedHeight = Number.parseFloat(textarea.style.height)
     const viewportRect = viewportRef.current?.getBoundingClientRect()
     const parentRect = (box.offsetParent as HTMLElement | null)?.getBoundingClientRect()
     const parentLeft = parentRect?.left ?? 0
     const parentTop = parentRect?.top ?? 0
+    const startLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left - parentLeft
+    const startTop = Number.isFinite(parsedTop) ? parsedTop : rect.top - parentTop
+    // Prefer the inline textarea height over getBoundingClientRect(): the inline
+    // value is the exact state we later persist, so a click cannot introduce a
+    // fractional/rounded-height drift.
+    const startWidth = Number.isFinite(parsedWidth) ? parsedWidth : rect.width
+    const startHeight = Number.isFinite(parsedHeight) ? parsedHeight : textareaHeight
     const viewportLeft = (viewportRect?.left ?? 0) - parentLeft
     const viewportTop = (viewportRect?.top ?? 0) - parentTop
     const viewportRight = (viewportRect?.right ?? window.innerWidth) - parentLeft
     const viewportBottom = (viewportRect?.bottom ?? window.innerHeight) - parentTop
-    const parsedLeft = Number.parseFloat(box.style.left)
-    const parsedTop = Number.parseFloat(box.style.top)
-    const startLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left - parentLeft
-    const startTop = Number.isFinite(parsedTop) ? parsedTop : rect.top - parentTop
     composerResizeRef.current = {
       direction,
       pointerId: event.pointerId,
+      moved: false,
       startX: event.clientX, startY: event.clientY,
-      startLeft, startTop, startWidth: rect.width, startHeight: textareaHeight,
+      startLeft, startTop, startWidth, startHeight,
       minLeft: viewportLeft + 8, maxRight: viewportRight - 8,
       minTop: viewportTop + 8, maxBottom: viewportBottom - 8,
       chromeHeight: Math.max(0, rect.height - textareaHeight),
-      lastLeft: startLeft, lastTop: startTop, lastWidth: rect.width, lastHeight: textareaHeight,
+      lastLeft: startLeft, lastTop: startTop, lastWidth: startWidth, lastHeight: startHeight,
     }
-    composerLeftOverrideRef.current = { signature: composerAnchorSignatureRef.current, left: startLeft, top: startTop }
-    box.dataset.resizing = direction
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
   }
 
@@ -4796,6 +4813,18 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const dx = event.clientX - resize.startX
     const dy = event.clientY - resize.startY
     const { direction } = resize
+    if (!resize.moved) {
+      const horizontalDrag = (direction.includes('e') || direction.includes('w')) && Math.abs(dx) >= COMPOSER_RESIZE_THRESHOLD
+      const verticalDrag = (direction.includes('n') || direction.includes('s')) && Math.abs(dy) >= COMPOSER_RESIZE_THRESHOLD
+      if (!horizontalDrag && !verticalDrag) return
+      resize.moved = true
+      composerLeftOverrideRef.current = {
+        signature: composerAnchorSignatureRef.current,
+        left: resize.startLeft, top: resize.startTop,
+        width: resize.startWidth, height: resize.startHeight,
+      }
+      if (composerBoxRef.current !== null) composerBoxRef.current.dataset.resizing = direction
+    }
     const east = direction.includes('e')
     const west = direction.includes('w')
     const north = direction.includes('n')
@@ -4832,6 +4861,8 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     if (override !== null && override.signature === composerAnchorSignatureRef.current) {
       override.left = left
       override.top = top
+      override.width = width
+      override.height = height
     }
   }
 
@@ -4841,21 +4872,15 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     composerResizeRef.current = null
     if (composerBoxRef.current !== null) delete composerBoxRef.current.dataset.resizing
     try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+    // A plain border click is a no-op: keep the exact previous size/position
+    // and avoid even a React re-render.
+    if (!resize.moved) return
     const next: ComposerBoxSize = {
       width: Math.round(clampComposerValue(resize.lastWidth, COMPOSER_BOX_MIN_WIDTH, COMPOSER_BOX_MAX_WIDTH)),
       height: Math.round(clampComposerValue(resize.lastHeight, COMPOSER_BOX_MIN_HEIGHT, COMPOSER_BOX_MAX_HEIGHT)),
     }
     saveComposerBoxSize(next)
-    setComposerBox(next)
-  }
-
-  const resetComposerResize = (event: React.MouseEvent<HTMLDivElement>): void => {
-    event.preventDefault()
-    event.stopPropagation()
-    composerLeftOverrideRef.current = null
-    const next = { ...COMPOSER_BOX_DEFAULT }
-    saveComposerBoxSize(next)
-    setComposerBox(next)
+    setComposerBox(current => current.width === next.width && current.height === next.height ? current : next)
   }
 
   const renderComposer = (): ReactNode => {
@@ -4867,21 +4892,34 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const availableHeight = viewportSize.height > 0 ? viewportSize.height : 800
     const maxWidth = Math.max(COMPOSER_BOX_MIN_WIDTH, Math.min(COMPOSER_BOX_MAX_WIDTH, availableWidth - 24))
     const maxHeight = Math.max(COMPOSER_BOX_MIN_HEIGHT, Math.min(COMPOSER_BOX_MAX_HEIGHT, availableHeight - 150))
-    const effectiveWidth = clampComposerValue(composerBox.width, COMPOSER_BOX_MIN_WIDTH, maxWidth)
-    const effectiveHeight = clampComposerValue(composerBox.height, COMPOSER_BOX_MIN_HEIGHT, maxHeight)
     const centerX = topOffset * 0 + document.viewport.x + (composerTarget.x + composerTarget.width / 2) * k
-    const halfWidth = effectiveWidth / 2
-    const composerMargin = 12
-    const clampedX = Math.min(Math.max(centerX, halfWidth + composerMargin), Math.max(halfWidth + composerMargin, availableWidth - halfWidth - composerMargin))
     const belowY = topOffset + document.viewport.y + (composerTarget.y + composerTarget.height) * k + (composerTarget.type === 'image' ? 110 : 14)
     const anchorSignature = `${composerTarget.id}|${Math.round(centerX)}|${Math.round(belowY)}|${availableWidth}|${availableHeight}`
     composerAnchorSignatureRef.current = anchorSignature
-    const naturalLeft = clampedX - halfWidth
     const positionOverride = composerLeftOverrideRef.current
     const hasPositionOverride = positionOverride !== null && positionOverride.signature === anchorSignature
-    const composerLeft = hasPositionOverride
-      ? clampComposerValue(positionOverride.left, 8, Math.max(8, availableWidth - effectiveWidth - 8))
-      : naturalLeft
+    // While a manual resize is active (or after it finishes) the override also
+    // carries live width/height, so an unrelated re-render mid-drag cannot snap
+    // the box back to the previous state for a frame.
+    // Drag-created overrides were already bounded against the real viewport
+    // rect (using measured chrome height), so only clamp them to the absolute
+    // limits here. Re-clamping to the coarser `maxHeight` estimate would shrink
+    // a freshly dragged box on release and look like size drift.
+    const effectiveWidth = clampComposerValue(
+      hasPositionOverride ? positionOverride.width : composerBox.width,
+      COMPOSER_BOX_MIN_WIDTH,
+      hasPositionOverride ? COMPOSER_BOX_MAX_WIDTH : maxWidth,
+    )
+    const effectiveHeight = clampComposerValue(
+      hasPositionOverride ? positionOverride.height : composerBox.height,
+      COMPOSER_BOX_MIN_HEIGHT,
+      hasPositionOverride ? COMPOSER_BOX_MAX_HEIGHT : maxHeight,
+    )
+    const halfWidth = effectiveWidth / 2
+    const composerMargin = 12
+    const clampedX = Math.min(Math.max(centerX, halfWidth + composerMargin), Math.max(halfWidth + composerMargin, availableWidth - halfWidth - composerMargin))
+    const naturalLeft = clampedX - halfWidth
+    const composerLeft = hasPositionOverride ? positionOverride.left : naturalLeft
     const estimatedPanelHeight = effectiveHeight + 64 + (linkedCount > 0 ? 30 : 0) + (effectiveWidth < 540 ? 36 : 0)
     const anchorTopY = topOffset + document.viewport.y + composerTarget.y * k
     let top = belowY
@@ -4998,7 +5036,6 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         onPointerMove={moveComposerResize}
         onPointerUp={finishComposerResize}
         onPointerCancel={finishComposerResize}
-        onDoubleClick={resetComposerResize}
       />)}
     </div>
   }
@@ -5064,6 +5101,22 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         }
         if (node !== undefined && node.type === 'text' && !isAnnotationCard(node)) {
           items.push({ label: tt('canvas.polish.button'), icon: 'sparkle', action: () => setPolishNode({ screen: { x: contextMenu.screen.x, y: contextMenu.screen.y }, nodeId: node.id }) })
+        }
+        if (node !== undefined) {
+          items.push({
+            label: tt('canvas.referenceToChat'),
+            icon: 'chat',
+            action: () => {
+              if (document === null) return
+              setReferenceTarget({
+                canvasId: document.id,
+                canvasTitle: document.title,
+                nodeId: node.id,
+                nodeTitle: node.title,
+                nodeType: node.type,
+              })
+            },
+          })
         }
         if (node === undefined || !isAnnotationCard(node)) items.push({ label: tt('canvas.duplicate'), icon: 'duplicate', action: () => duplicateNode(contextMenu.nodeId) })
         items.push({ label: tt('canvas.delete'), icon: 'trash', action: () => deleteNode(contextMenu.nodeId), danger: true })
@@ -5458,6 +5511,12 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       onRetry={retryPromptEnhance}
       onApply={applyPromptEnhance}
       onClose={closePromptEnhance}
+    /> : null}
+
+    {referenceTarget !== null ? <CanvasConversationPicker
+      bridge={conversation}
+      target={referenceTarget}
+      onClose={() => setReferenceTarget(null)}
     /> : null}
 
     {error !== null ? <div className={css.errorToast} role="status" data-canvas-no-zoom="">

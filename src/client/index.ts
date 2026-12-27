@@ -26,6 +26,7 @@ import { ImageGenSettingsSection, ImageGenSettingsCardController } from './Setti
 import { IMAGE_GEN_SECTION_ID, OPEN_IMAGE_GEN_CONFIG_EVENT } from './config-entry.tsx'
 import { bindImageGenScope, type ImageGenScope } from './settings-scope.ts'
 import { setInfiniteCanvasRuntime } from './canvas-runtime.ts'
+import { createCanvasConversationBridge, registerCanvasReferenceSource, type InputTriggerServiceLike } from './canvas-conversation.ts'
 
 /** Locale namespace owned by the plugin (kept compatible with upstream). */
 const NS = 'dsh-imagegen'
@@ -168,7 +169,20 @@ export function apply(ctx: ClientContext): void {
 
   // Runtime shared with the keyed main panel.
   const api = new ImageGenApi()
-  setInfiniteCanvasRuntime({ api, scope })
+  const conversation = createCanvasConversationBridge(ctx, api)
+  // Register the codec that resolves canvas-node reference chips at send time.
+  // ui-input-trigger may mount slightly after this plugin, so wait for its
+  // `inputTriggers` service instead of assuming boot order.
+  ctx.inject(['inputTriggers'], (triggerScope) => {
+    triggerScope.effect(
+      () => registerCanvasReferenceSource(
+        triggerScope.get('inputTriggers') as InputTriggerServiceLike | undefined,
+        api,
+      ),
+      'dsh-infinite-canvas: conversation reference codec',
+    )
+  })
+  setInfiniteCanvasRuntime({ api, scope, conversation })
 
   // Left sidebar entry named 「无限画布」. The matching `main` keyed body is
   // the canvas itself, so selecting the entry opens it as the center workspace.
