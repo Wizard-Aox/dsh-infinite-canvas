@@ -81,6 +81,7 @@ function useCanvasFeed(api: ImageGenApi, scope: ImageGenScope) {
   useEffect(() => {
     let disposed = false
     let refreshing = false
+    let initialized = false
     let lastHistoryRefresh = 0
     const refresh = (): void => {
       if (refreshing) return
@@ -92,6 +93,18 @@ function useCanvasFeed(api: ImageGenApi, scope: ImageGenScope) {
           const previous = tasksRef.current
           const previousById = new Map(previous.map(task => [task.id, task] as const))
           const restored: GenerationTask[] = []
+          if (!initialized) {
+            // First load after opening/refreshing the page: never hydrate every
+            // historical task result (multiple base64 images each). Those old
+            // tasks are already reflected in canvas nodes/assets; only tasks
+            // that transition from running to done during this session need
+            // their full result fetched below.
+            initialized = true
+            const initial = summaries as GenerationTask[]
+            tasksRef.current = initial
+            if (initial.length > 0) setTasks(initial)
+            return
+          }
           for (const summary of summaries) {
             if (summary.status === 'completed' || summary.status === 'failed' || summary.status === 'cancelled') {
               const held = previousById.get(summary.id)
@@ -99,8 +112,13 @@ function useCanvasFeed(api: ImageGenApi, scope: ImageGenScope) {
                 restored.push({ ...held, ...summary } as GenerationTask)
                 continue
               }
-              // A complete summary may not embed the result image; fetch it so
-              // the canvas can hydrate a finished node even after a reload.
+              // Hydrate only tasks that were active in an earlier poll of this
+              // session (or newly appeared after mount). Old terminal summaries
+              // loaded from the initial poll stay lightweight summaries.
+              if (held !== undefined && held.status === summary.status) {
+                restored.push(summary as GenerationTask)
+                continue
+              }
               try {
                 const full = await api.taskGet(summary.id)
                 restored.push(full)
@@ -116,8 +134,17 @@ function useCanvasFeed(api: ImageGenApi, scope: ImageGenScope) {
             const before = previousById.get(task.id)
             return before === undefined || before.status !== task.status
           })
-          tasksRef.current = restored
-          setTasks(restored)
+          // Polling every 1.5s must not replace the tasks array with an equal
+          // copy: that re-rendered the entire canvas workspace on every tick.
+          const nextFeedChanged = restored.length !== previous.length || restored.some((task, index) => {
+            const before = previous[index]
+            return before === undefined || before.id !== task.id || before.status !== task.status
+              || before.error !== task.error || (before.result === undefined && task.result !== undefined)
+          })
+          if (nextFeedChanged) {
+            tasksRef.current = restored
+            setTasks(restored)
+          }
           const now = Date.now()
           if (changed && now - lastHistoryRefresh > 1200) {
             lastHistoryRefresh = now

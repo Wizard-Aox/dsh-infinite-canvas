@@ -55,6 +55,9 @@ const SKETCH_WIDTH_DOTS = [5, 8, 12]
 const SKETCH_ERASER_RADIUS = 16
 const HISTORY_LIMIT = 60
 const WORLD_PAD = 12000
+/** Below this zoom nodes render as lightweight overview cards (thumbnail/text
+ *  preview only, no toolbars/inputs/handles). Zoom in to get the full editor. */
+const LOW_DETAIL_ZOOM = 0.72
 /** Footprint of the prompt card the 标注 tool drops next to a boxed image. */
 const ANNOTATION_TEXT_SIZE = { width: 268, height: 132 }
 /** Horizontal gap used when new nodes are laid out beside their source. */
@@ -4213,6 +4216,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const gridSize = GRID_SIZE * (document?.viewport.k ?? 1)
   const gridOffsetX = (document?.viewport.x ?? 0) % gridSize
   const gridOffsetY = (document?.viewport.y ?? 0) % gridSize
+  const lowDetailZoom = (document?.viewport.k ?? 1) < LOW_DETAIL_ZOOM
 
   // ------------------------------------------------------------- render
 
@@ -4241,6 +4245,62 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const draftRect = annotationDraft !== null && annotationDraft.nodeId === node.id ? annotationDraft.rect : null
     const referenceOrder = referenceOrderByNodeId.get(node.id)
     const storedPromptText = typeof metadata.prompt === 'string' ? metadata.prompt.trim() : ''
+    // Overview LOD: at far zoom the full node chrome (hover toolbar with a
+    // dozen SVG buttons, textareas, handles) is neither readable nor clickable
+    // at that scale, yet dominates DOM/render cost when dozens are visible.
+    // Keep drag/select/context-menu/double-click-preview, drop everything else;
+    // zooming in switches back to the full editor automatically.
+    const overview = lowDetailZoom && !annotating && !isSketch
+    if (overview) {
+      const nodeClass = isSketch ? css.sketchNode : isConfig ? css.configNode : isTextual ? css.textNode : css.imageNode
+      return <div
+        key={node.id}
+        data-node-id={node.id}
+        data-lod="overview"
+        className={`${css.node} ${css.nodeOverview} ${nodeClass} ${isSelected ? css.nodeSelected : ''} ${isRelated ? css.nodeRelated : ''} ${isConnectTarget ? css.nodeConnectTarget : ''}`}
+        style={{ left: node.x, top: node.y, width: node.width, height: node.height }}
+        onPointerDown={event => handleNodePointerDown(event, node.id)}
+        onDoubleClick={event => {
+          if (!hasImage || node.type !== 'image') return
+          event.preventDefault()
+          event.stopPropagation()
+          openImageNode(node)
+        }}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!selectedIds.has(node.id)) setSelectedIds(new Set([node.id]))
+          setContextMenu({ type: 'node', screen: { x: event.clientX, y: event.clientY }, nodeId: node.id })
+        }}
+      >
+        {isTextual
+          ? <div className={css.overviewText}>
+              <div className={css.overviewTitle}>{node.title}</div>
+              <div className={css.overviewBody}>{isConfig ? (metadata.prompt ?? '') : (metadata.text ?? '')}</div>
+            </div>
+          : isFile
+            ? <div className={css.overviewText}>
+                <div className={css.overviewTitle}>{node.title}</div>
+                <div className={css.overviewBody}>{hasFile ? (asset?.name ?? fileKindLabel(fileKind)) : fileKindLabel(fileKind)}</div>
+              </div>
+            : isGenerating
+              ? <div className={css.overviewState}><span className={css.nodeSpinner} aria-hidden="true" /><span>{tt('canvas.generatingNode')}</span></div>
+              : isError
+                ? <div className={css.overviewState}>{metadata.error ?? tt('canvas.generateFailed')}</div>
+                : hasImage
+                  ? <div className={css.overviewImageBody}>
+                      <CanvasNodeImage
+                        url={asset.url}
+                        title={node.title}
+                        previewTitle={tt('canvas.preview.doubleClick')}
+                        worldWidth={node.width}
+                        worldHeight={node.height}
+                        zoom={document?.viewport.k ?? 1}
+                      />
+                    </div>
+                  : <div className={css.overviewState}>{tt('canvas.emptyImageNode')}</div>}
+      </div>
+    }
     const boxStyle = (rect: CanvasRect): CSSProperties => ({
       left: `${rect.x * 100}%`,
       top: `${rect.y * 100}%`,
@@ -4566,7 +4626,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
               markerEnd={active ? 'url(#conn-arrow-active)' : 'url(#conn-arrow)'}
             />
             {/* A soft light band glides along the path (source -> target). */}
-            <path d={path} className={`${css.connectionFlow} ${active ? css.connectionFlowActive : ''}`} />
+            {lowDetailZoom ? null : <path d={path} className={`${css.connectionFlow} ${active ? css.connectionFlowActive : ''}`} />}
           </g>
         })}
         {connecting !== null ? (() => {
@@ -4904,7 +4964,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         {backgroundMode === 'dotGrid' ? <DotGridBackground /> : null}
         {backgroundMode === 'shapeGrid' ? <ShapeGridBackground /> : null}
       </div>
-      <div className={css.world} style={{ transform: `translate(${document?.viewport.x ?? 0}px, ${document?.viewport.y ?? 0}px) scale(${document?.viewport.k ?? 1})` }}>
+      <div className={css.world} data-low-detail={lowDetailZoom ? '' : undefined} style={{ transform: `translate(${document?.viewport.x ?? 0}px, ${document?.viewport.y ?? 0}px) scale(${document?.viewport.k ?? 1})` }}>
         {renderConnections()}
         {renderedNodes.map(renderNode)}
         {Object.entries(skillRuns).map(([taskId, trace]) => <SkillRunCard
