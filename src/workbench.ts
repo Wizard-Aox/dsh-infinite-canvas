@@ -1,12 +1,14 @@
 /**
  * Versioned local "layer workbench" recipe.
  *
- * A workbench document is an optional fixed background plus ordered, independently
- * transformable layers (or just transparent space when both are absent). It is
- * intentionally framework-free: the host uses the
- * validator before persisting a canvas, while the browser uses the same module
- * for live editing and export. Legacy poster recipes (version 1) are migrated
- * on read and never rewritten in place.
+ * A workbench document is ordered, independently transformable layers over an
+ * unbounded workspace (or just transparent space when no layers exist). The
+ * legacy `background` field is still accepted for old saved recipes, then
+ * promoted into the bottom image layer so every visible object is editable.
+ * It is intentionally framework-free: the host uses the validator before
+ * persisting a canvas, while the browser uses the same module for live editing
+ * and export. Legacy poster recipes (version 1) are migrated on read and never
+ * rewritten in place.
  */
 import { isPosterDocument, isRecipeAssetRef, wrapPosterText, type PosterDocument } from './poster.ts'
 import type { CanvasAssetRef, WorkbenchInstanceDocument, WorkbenchInstanceSummary } from './protocol.ts'
@@ -66,9 +68,9 @@ export interface WorkbenchDocument {
   width: number
   height: number
   /**
-   * Optional fixed background image. Omitted for a blank transparent workbench
-   * opened from the toolbox without a selected picture. Layers still draw
-   * back-to-front over transparency in both the preview and the PNG export.
+   * Legacy version-2 fixed background image. New documents store the former
+   * background as the bottom image layer instead; `promoteWorkbenchBackground`
+   * upgrades old recipes without changing what they render.
    */
   background?: CanvasAssetRef
   layers: WorkbenchLayer[]
@@ -181,6 +183,50 @@ export function createWorkbenchImageLayer(input: {
     rotation: 0,
     outline: false,
     asset: input.asset,
+  }
+}
+
+/** A full-frame image layer used for promoted legacy backgrounds / base seeds. */
+function framedImageLayer(asset: CanvasAssetRef, width: number, height: number, layerId: string): WorkbenchImageLayer {
+  return {
+    id: layerId,
+    type: 'image',
+    ...(asset.name === undefined || asset.name.trim() === '' ? {} : { name: asset.name.trim().slice(0, 200) }),
+    opacity: 1,
+    visible: true,
+    x: 0,
+    y: 0,
+    width,
+    height,
+    rotation: 0,
+    outline: false,
+    asset,
+  }
+}
+
+/**
+ * Move a legacy fixed background into the bottom-most image layer so it gets
+ * a layer label, selection box and the same transform controls as every other
+ * picture. Geometry and stacking are preserved; the input is never mutated.
+ */
+export function promoteWorkbenchBackground(document: WorkbenchDocument): WorkbenchDocument {
+  const background = document.background
+  if (background === undefined) return document
+  // A legacy document could hold a background plus the full 40-layer budget.
+  // Keep that rare recipe intact rather than creating an invalid 41-layer doc.
+  if (document.layers.length >= MAX_WORKBENCH_LAYERS) return document
+  const used = new Set(document.layers.map(layer => layer.id))
+  const stem = `base-${background.assetId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'image'}`
+  let layerId = stem
+  let suffix = 1
+  while (used.has(layerId)) {
+    suffix += 1
+    layerId = `${stem}-${suffix}`
+  }
+  const { background: _background, ...rest } = document
+  return {
+    ...rest,
+    layers: [framedImageLayer(background, document.width, document.height, layerId), ...document.layers],
   }
 }
 
@@ -321,18 +367,16 @@ export function workbenchContentBounds(document: WorkbenchDocument, measureText?
   return { minX, minY, maxX, maxY }
 }
 
-/** Build the initial workbench for one selected picture: it becomes the fixed
- *  background and keeps its native aspect ratio, shrinking only past the
- *  document-side bound. */
-export function createWorkbenchDocumentForAsset(asset: CanvasAssetRef): WorkbenchDocument {
+/**
+ * Build the initial workbench for one selected picture: it becomes an editable
+ * bottom image layer and sets the document's base frame to its native aspect
+ * ratio, shrinking only past the document-side bound.
+ */
+export function createWorkbenchDocumentForAsset(asset: CanvasAssetRef, layerId = 'base-image'): WorkbenchDocument {
   const scale = Math.min(1, MAX_WORKBENCH_SIDE / Math.max(asset.width, asset.height, 1))
-  return {
-    version: 2,
-    width: Math.max(1, Math.round(asset.width * scale)),
-    height: Math.max(1, Math.round(asset.height * scale)),
-    background: asset,
-    layers: [],
-  }
+  const width = Math.max(1, Math.round(asset.width * scale))
+  const height = Math.max(1, Math.round(asset.height * scale))
+  return { version: 2, width, height, layers: [framedImageLayer(asset, width, height, layerId)] }
 }
 
 /** Summary row for the workbench instance switcher (same shape as a canvas row). */

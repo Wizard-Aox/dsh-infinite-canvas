@@ -41,6 +41,11 @@ Summary of modifications since the upstream snapshot:
   and gallery hand-off, image and text layers, drag-and-drop file imports,
   linked width/height sliders, an infinite workspace with content-bounds PNG
   export, layer-label drag reordering, and legacy poster migration.
+- v0.4.1: Workbench layer entries gain per-row delete, a right-click action
+  menu and inline rename. Canvas images opened from the node toolbar or
+  toolbox join the most recent existing instance as editable layers (creating
+  a new instance only when none exists), and legacy fixed backgrounds are
+  promoted to editable bottom layers on read.
 - Removed unused legacy host routes and modules for conversation/agent images,
   image sharing, object-storage probing, self-update checks, diagnostics
   readback, client boot reporting, task cancel/retry, and background

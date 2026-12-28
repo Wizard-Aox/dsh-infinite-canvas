@@ -9,12 +9,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { CanvasStore } from '../src/canvas-store.ts'
 import { isPosterDocument, type PosterDocument } from '../src/poster.ts'
-import type { CanvasAssetRef, CanvasNode } from '../src/protocol.ts'
+import type { CanvasAssetRef, CanvasNode, WorkbenchInstanceDocument } from '../src/protocol.ts'
 import {
   DEFAULT_WORKBENCH_HEIGHT, DEFAULT_WORKBENCH_WIDTH, MAX_WORKBENCH_LAYER_SIDE, MAX_WORKBENCH_LAYERS, appendWorkbenchImageAssets,
   createEmptyWorkbenchDocument, createWorkbenchDocumentForAsset, createWorkbenchImageLayer, createWorkbenchTextLayer,
   isWorkbenchDocument, mergeWorkbenchDocuments, moveWorkbenchLayer, normalizeRotation, reorderWorkbenchLayer,
-  summarizeWorkbenchInstance, upgradePosterDocument, workbenchContentBounds, workbenchRecipeFrom,
+  promoteWorkbenchBackground, summarizeWorkbenchInstance, upgradePosterDocument, workbenchContentBounds, workbenchRecipeFrom,
   type WorkbenchDocument,
 } from '../src/workbench.ts'
 import {
@@ -166,6 +166,35 @@ assert.deepEqual(
   { minX: -50, minY: -30, maxX: 100, maxY: 100 },
   'negative positions and wrapped text lines extend the composition bounds',
 )
+
+// 6d. Legacy fixed backgrounds become bottom editable layers (labels + handles).
+const promoted = promoteWorkbenchBackground(document)
+assert.equal(promoted.background, undefined, 'promoted document no longer uses a fixed background')
+assert.deepEqual(promoted.layers.map(layer => layer.id), [
+  `base-${base.assetId.slice(0, 12)}`, 'title', 'guide', 'custom',
+], 'background is prepended below every existing layer')
+const promotedBase = promoted.layers[0]
+assert.ok(promotedBase?.type === 'image')
+assert.deepEqual(
+  [promotedBase.x, promotedBase.y, promotedBase.width, promotedBase.height, promotedBase.name, promotedBase.asset.assetId],
+  [0, 0, 1024, 1024, 'a.png', base.assetId],
+  'promoted base keeps the full original frame and asset identity',
+)
+assert.equal(document.background, base, 'promotion never mutates the source document')
+assert.equal(document.layers.length, 3)
+assert.equal(promoteWorkbenchBackground(blank), blank, 'documents without a background are returned unchanged')
+const idCollision = promoteWorkbenchBackground({
+  ...document,
+  layers: [{ ...centeredOdd, id: `base-${base.assetId.slice(0, 12)}` }, ...document.layers],
+})
+assert.equal(new Set(idCollision.layers.map(layer => layer.id)).size, idCollision.layers.length, 'promoted layer id never collides with existing ids')
+const fullLegacy = {
+  ...document,
+  layers: Array.from({ length: MAX_WORKBENCH_LAYERS }, (_, index) => ({
+    ...centeredOdd, id: `legacy-full-${index}`,
+  })),
+}
+assert.equal(promoteWorkbenchBackground(fullLegacy), fullLegacy, 'a full legacy document is left valid instead of exceeding the layer budget')
 
 // 7. Library/canvas selections append in order as native-size layers; no input mutation.
 const empty: WorkbenchDocument = { version: 2, width: 1024, height: 1024, background: base, layers: [] }
@@ -326,7 +355,9 @@ try {
   assert.equal(second.title, '配方 A', 'create trims a custom title')
   let instances = await store.list()
   assert.equal(instances[0]?.id, second.id, 'newest instance is written first')
-  assert.equal(instances[0]?.layerCount, document.layers.length)
+  assert.equal(instances[0]?.layerCount, document.layers.length + 1, 'legacy background counts as an editable layer after creation')
+  assert.equal(second.workbench.background, undefined)
+  assert.equal(second.workbench.layers[0]?.type === 'image' ? second.workbench.layers[0].asset.assetId : '', base.assetId)
   assert.equal(instances.some(item => item.id === first.id), true)
 
   const saved = await store.save({ ...first, title: '  重命名  ', workbench: JSON.parse(JSON.stringify(document)) as WorkbenchDocument }, first.revision)
@@ -349,7 +380,22 @@ try {
     appended.instance.workbench.layers.slice(-2).map(layer => layer.type === 'image' ? layer.name : undefined),
     ['b.png', 'c.png'],
   )
-  assert.deepEqual(appended.instance.workbench.background, document.background, 'external add keeps the fixed background')
+  assert.equal(appended.instance.workbench.background, undefined, 'external add never reintroduces a fixed background')
+  assert.equal(appended.instance.workbench.layers[0]?.type === 'image' ? appended.instance.workbench.layers[0].asset.assetId : '', base.assetId, 'the promoted base stays the bottom layer')
+
+  // Instances written by v0.4.0 may still contain the legacy background on disk.
+  const legacyPath = path.join(instanceRoot, 'instances', 'legacy-file.json')
+  await fs.mkdir(path.dirname(legacyPath), { recursive: true })
+  await fs.writeFile(legacyPath, JSON.stringify({
+    version: 1, id: 'legacy-file', title: '旧实例', revision: 1, createdAt: 1, updatedAt: 1, workbench: document,
+  }), 'utf8')
+  const readLegacy = await store.read('legacy-file')
+  assert.equal(readLegacy?.workbench.background, undefined, 'old on-disk background is promoted on read')
+  assert.equal(readLegacy?.workbench.layers.length, 4)
+  await store.appendAssets('legacy-file', [guide])
+  const rewrittenLegacy = JSON.parse(await fs.readFile(legacyPath, 'utf8')) as WorkbenchInstanceDocument
+  assert.equal(rewrittenLegacy.workbench.background, undefined, 'the next save writes the editable-layer form')
+  assert.equal(rewrittenLegacy.workbench.layers.length, 5)
 
   const fullWorkbench: WorkbenchDocument = {
     ...createEmptyWorkbenchDocument(),
@@ -371,8 +417,24 @@ try {
   await assert.rejects(() => store.save({ ...savedAgain, title: 'resurrect' }), /实例不存在/, 'save cannot resurrect a removed instance')
   assert.equal(remaining.some(item => item.id === full.id), true, 'deleting one instance never touches the others')
   assert.deepEqual(createWorkbenchDocumentForAsset(guide), {
-    version: 2, width: 768, height: 1024, background: guide, layers: [],
-  }, 'first-time import uses the selected picture as the native-size background')
+    version: 2,
+    width: 768,
+    height: 1024,
+    layers: [{
+      id: 'base-image',
+      type: 'image',
+      name: 'b.png',
+      opacity: 1,
+      visible: true,
+      x: 0,
+      y: 0,
+      width: 768,
+      height: 1024,
+      rotation: 0,
+      outline: false,
+      asset: guide,
+    }],
+  }, 'first-time import creates an editable native-size bottom layer, not a hidden background')
 } finally {
   await fs.rm(instanceRoot, { recursive: true, force: true })
 }

@@ -1,18 +1,23 @@
 /**
- * Local layer workbench: stack transparent images or text over a fixed base,
- * then move/scale/rotate them without calling a model. The live canvas and PNG
- * export share one renderer. Saving stores the editable recipe on a new image
- * node; old version-1 poster recipes arrive here already upgraded.
+ * Local layer workbench: stack images or text on an infinite workspace, then
+ * move/scale/rotate every layer without calling a model. Legacy fixed bases are
+ * promoted to the bottom editable image layer. The live canvas and PNG export
+ * share one renderer. Saving stores the editable recipe in an independent
+ * persisted instance and links synthesized image nodes to it; old version-1
+ * poster recipes arrive here already upgraded.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  useEffect, useLayoutEffect, useRef, useState,
+  type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { createPortal } from 'react-dom'
-import { Eye, EyeOff, Pencil, Plus } from 'lucide-react'
+import { Eye, EyeOff, Pencil, Plus, Trash2 } from 'lucide-react'
 import type { WorkbenchDocument, WorkbenchImageLayer, WorkbenchLayer, WorkbenchTextLayer } from '../workbench.ts'
 import {
   MAX_WORKBENCH_COORD, MAX_WORKBENCH_LAYER_SIDE, MAX_WORKBENCH_LAYERS, MAX_WORKBENCH_SIDE,
   appendWorkbenchImageAssets, createEmptyWorkbenchDocument, createWorkbenchDocumentForAsset, createWorkbenchTextLayer,
-  isWorkbenchDocument, mergeWorkbenchDocuments, moveWorkbenchLayer, normalizeRotation, summarizeWorkbenchInstance,
-  workbenchContentBounds,
+  isWorkbenchDocument, mergeWorkbenchDocuments, moveWorkbenchLayer, normalizeRotation, promoteWorkbenchBackground,
+  summarizeWorkbenchInstance, workbenchContentBounds,
 } from '../workbench.ts'
 import {
   MAX_WORKBENCH_ZOOM, MIN_WORKBENCH_ZOOM, WORKBENCH_ZOOM_STEP, clampWorkbenchView, clampWorkbenchZoom, fitWorkbenchContent,
@@ -33,12 +38,20 @@ interface Props {
   api: ImageGenApi
   /** Reopen this persisted instance when it still exists; otherwise fall back to the seed/latest. */
   instanceId?: string
-  /** Selected picture used as the fixed base; omitted for a blank transparent workbench. */
+  /** Selected picture seeded as the bottom editable layer; omitted for a blank transparent workbench. */
   asset?: CanvasAssetRef
   /** Extra library/canvas images selected with the base; appended in order. */
   initialAssets?: CanvasAssetRef[]
   /** Legacy node recipe imported into a brand-new instance on first open. */
   recipe?: WorkbenchDocument
+  /**
+   * Canvas image entry without an explicit "new instance" choice (node toolbar
+   * / toolbox): if the source node has no linked instance yet, append its
+   * images as layers to the most recently updated existing instance instead
+   * of silently creating another one. Falls back to creating a new instance
+   * only when none exists.
+   */
+  preferExistingInstance?: boolean
   /** Explicitly synthesize the current instance into a new canvas image node. */
   onSynthesize: (
     workbench: WorkbenchDocument,
@@ -75,7 +88,7 @@ function seedWorkbench(input: Pick<Props, 'asset' | 'initialAssets' | 'recipe'>)
   const hasRecipe = recipe !== undefined && isWorkbenchDocument(recipe)
   if (!hasRecipe && asset === undefined && initialAssets.length === 0) return undefined
   const fresh = hasRecipe
-    ? clone(recipe)
+    ? promoteWorkbenchBackground(clone(recipe))
     : asset === undefined ? createEmptyWorkbenchDocument() : createWorkbenchDocumentForAsset(asset)
   if (initialAssets.length === 0) return fresh
   return appendWorkbenchImageAssets(fresh, initialAssets.map(nextAsset => ({
@@ -91,7 +104,7 @@ function textHandleHeight(layer: WorkbenchTextLayer): number {
   return Math.max(layer.fontSize * 1.25, layer.fontSize * 1.25 * lines)
 }
 
-export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], recipe, onSynthesize, onInstanceLinked, onClose }: Props): React.JSX.Element {
+export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], recipe, preferExistingInstance = false, onSynthesize, onInstanceLinked, onClose }: Props): React.JSX.Element {
   // Rendering stays safe while the instance list/first document loads: the
   // placeholder document is never shown and never persisted.
   const [document, setDocument] = useState<WorkbenchDocument>(() => createEmptyWorkbenchDocument())
@@ -102,6 +115,11 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draggingLayerId, setDraggingLayerId] = useState<string | null>(null)
   const [layerDropTarget, setLayerDropTarget] = useState<{ id: string; placement: 'above' | 'below' } | null>(null)
+  /** Inline layer-name editing (double-click label or context-menu rename). */
+  const [editingLayerId, setEditingLayerId] = useState<string | null>(null)
+  const [layerNameDraft, setLayerNameDraft] = useState('')
+  /** Right-click menu anchored in viewport coordinates (fixed, never clipped by the list). */
+  const [layerMenu, setLayerMenu] = useState<{ layerId: string; x: number; y: number } | null>(null)
   const [lockAspect, setLockAspect] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -133,6 +151,9 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
   const viewportRef = useRef<HTMLDivElement>(null)
   const dialogRef = useRef<HTMLElement>(null)
   const pickerHostRef = useRef<HTMLDivElement>(null)
+  const renameInputRef = useRef<HTMLInputElement>(null)
+  /** Tracks the active inline rename synchronously so blur after Escape cannot commit. */
+  const editingLayerRef = useRef<string | null>(null)
   const images = useRef(new Map<string, HTMLImageElement>())
   const drag = useRef<{ pointerId: number; id: string; clientX: number; clientY: number; x: number; y: number; snapshot: WorkbenchDocument } | null>(null)
   /** Snapshot captured on slider pointerdown so one drag creates one undo step. */
@@ -195,9 +216,9 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
   /** Adopt one server instance as the active local document. `localDocument`
    *  is used when extra selected assets were appended on the way in; the
    *  original server copy stays the merge base and autosave persists the delta. */
-  const applyLoadedInstance = (instance: WorkbenchInstanceDocument, localDocument?: WorkbenchDocument): void => {
-    const base = clone(instance.workbench)
-    const local = localDocument === undefined ? clone(base) : clone(localDocument)
+  const applyLoadedInstance = (instance: WorkbenchInstanceDocument, localDocument?: WorkbenchDocument, selectId?: string): void => {
+    const base = promoteWorkbenchBackground(clone(instance.workbench))
+    const local = promoteWorkbenchBackground(localDocument === undefined ? clone(base) : clone(localDocument))
     baseInstanceRef.current = { ...instance, workbench: base }
     syncedRef.current = JSON.stringify({ title: instance.title, workbench: base })
     const nextMeta = stripInstance(instance)
@@ -205,9 +226,13 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
     current.current = local
     setMeta(nextMeta)
     setDocument(local)
-    setSelectedId(null)
+    setSelectedId(selectId ?? null)
     setDraggingLayerId(null)
     setLayerDropTarget(null)
+    editingLayerRef.current = null
+    setEditingLayerId(null)
+    setLayerNameDraft('')
+    setLayerMenu(null)
     setViewState(null)
     setPanMode(false)
     setPanning(false)
@@ -452,14 +477,21 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
         if (disposed) return
         let opened: WorkbenchInstanceDocument | undefined
         let localDocument: WorkbenchDocument | undefined
-        const addSelectedExtras = (baseDocument: WorkbenchDocument): WorkbenchDocument => {
-          if (initialAssets.length === 0) return baseDocument
-          return appendWorkbenchImageAssets(baseDocument, initialAssets.map(nextAsset => ({
+        let initialSelectionId: string | undefined
+        const appendAssets = (baseDocument: WorkbenchDocument, assets: CanvasAssetRef[]): WorkbenchDocument => {
+          if (assets.length === 0) return baseDocument
+          const result = appendWorkbenchImageAssets(baseDocument, assets.map(nextAsset => ({
             id: id(),
             asset: nextAsset,
             name: nextAsset.name,
-          }))).document
+          })))
+          // Select the last newly appended (topmost) layer so its label and
+          // transform box are immediately visible after the workbench opens.
+          if (result.addedIds.length > 0) initialSelectionId = result.addedIds[result.addedIds.length - 1]
+          return result.document
         }
+        const addSelectedExtras = (baseDocument: WorkbenchDocument): WorkbenchDocument => appendAssets(baseDocument, initialAssets)
+        const incomingAssets = asset === undefined ? initialAssets : [asset, ...initialAssets]
         if (instanceId !== undefined) {
           try {
             const existing = await api.instanceRead(instanceId)
@@ -471,12 +503,34 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
             // legacy recipe / latest-instance fallback below is the recovery.
           }
         }
+        if (opened === undefined && preferExistingInstance && recipe === undefined) {
+          // A plain canvas picture opened through the node toolbar / toolbox is
+          // an addition, not an implicit "new instance" command. Append it as
+          // an editable layer to the most recent existing instance first.
+          const latest = [...list].sort((a, b) => b.updatedAt - a.updatedAt)[0]
+          if (latest !== undefined) {
+            try {
+              const existing = await api.instanceRead(latest.id)
+              if (disposed) return
+              opened = existing
+              localDocument = appendAssets(existing.workbench, incomingAssets)
+              onInstanceLinked?.(existing.id)
+            } catch {
+              // The latest instance vanished between list and read; the seed
+              // path below can still create a fresh instance with the picture.
+            }
+          }
+        }
         if (opened === undefined) {
           const seed = seedWorkbench({ asset, initialAssets, recipe })
           if (seed !== undefined) {
+            const seededSelectionId = asset !== undefined || initialAssets.length > 0
+              ? seed.layers[seed.layers.length - 1]?.id
+              : undefined
             const created = await api.instanceCreate(tt('workbench.instance.untitled'), seed)
             if (disposed) return
             opened = created
+            initialSelectionId = seededSelectionId
             list = [summarizeWorkbenchInstance(created), ...list.filter(item => item.id !== created.id)]
             // Legacy recipes (and a node whose linked instance disappeared)
             // get linked to the newly imported instance. Fresh "new instance"
@@ -500,7 +554,7 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
         }
         if (disposed) return
         setInstances(list)
-        applyLoadedInstance(opened, localDocument)
+        applyLoadedInstance(opened, localDocument, initialSelectionId)
       } catch (caught) {
         if (!disposed) {
           setError(messageOf(caught))
@@ -514,6 +568,25 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
     // with a new key whenever the opening target changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api])
+
+  useEffect(() => {
+    if (editingLayerId === null) return
+    const input = renameInputRef.current
+    if (input === null) return
+    input.focus()
+    input.select()
+  }, [editingLayerId])
+
+  useEffect(() => {
+    if (layerMenu === null) return
+    const close = (): void => setLayerMenu(null)
+    window.addEventListener('resize', close)
+    window.addEventListener('blur', close)
+    return () => {
+      window.removeEventListener('resize', close)
+      window.removeEventListener('blur', close)
+    }
+  }, [layerMenu])
 
   // Debounced autosave (~650ms). saveState deliberately stays out of the deps:
   // a failed save is retried when the user next edits, not in a hot error loop.
@@ -1010,6 +1083,64 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
     if (next === current.current) return
     commit(next)
   }
+  const deleteLayerById = (layerId: string): void => {
+    if (busy) return
+    const latest = current.current
+    if (!latest.layers.some(layer => layer.id === layerId)) return
+    commit({ ...latest, layers: latest.layers.filter(layer => layer.id !== layerId) })
+    if (selectedId === layerId) setSelectedId(null)
+    if (editingLayerRef.current === layerId) {
+      editingLayerRef.current = null
+      setEditingLayerId(null)
+      setLayerNameDraft('')
+    }
+    setLayerMenu(currentMenu => currentMenu?.layerId === layerId ? null : currentMenu)
+  }
+  const startLayerRename = (layerId: string): void => {
+    if (busy) return
+    const target = current.current.layers.find(layer => layer.id === layerId)
+    if (target === undefined) return
+    setSelectedId(layerId)
+    editingLayerRef.current = layerId
+    setEditingLayerId(layerId)
+    setLayerNameDraft(target.name ?? layerLabel(target))
+    setLayerMenu(null)
+    setDraggingLayerId(null)
+    setLayerDropTarget(null)
+  }
+  /** Commit (Enter/blur) or cancel (Escape) one inline layer-name edit. */
+  const finishLayerRename = (save: boolean): void => {
+    const layerId = editingLayerRef.current
+    if (layerId === null) return
+    editingLayerRef.current = null
+    setEditingLayerId(null)
+    const draft = layerNameDraft.trim().slice(0, 200)
+    setLayerNameDraft('')
+    if (!save) return
+    const target = current.current.layers.find(layer => layer.id === layerId)
+    if (target === undefined) return
+    const before = target.name ?? ''
+    // Typing/confirming the fallback label (for example "图片图层") on a layer
+    // that has no custom name is not a change.
+    if (draft === before || (before === '' && draft === layerLabel(target))) return
+    applyLayerPatch({ ...target, name: draft === '' ? undefined : draft })
+  }
+  const openLayerMenu = (event: ReactMouseEvent<HTMLDivElement>, layerId: string): void => {
+    if (busy) return
+    event.preventDefault()
+    event.stopPropagation()
+    finishLayerRename(true)
+    setSelectedId(layerId)
+    const width = 172
+    const height = 92
+    const maxX = Math.max(8, globalThis.innerWidth - width - 8)
+    const maxY = Math.max(8, globalThis.innerHeight - height - 8)
+    setLayerMenu({
+      layerId,
+      x: clamp(Math.round(event.clientX), 8, maxX),
+      y: clamp(Math.round(event.clientY), 8, maxY),
+    })
+  }
 
   if (meta === null) {
     return createPortal(<div className={css.backdrop} data-layer-workbench="" data-canvas-no-zoom="" onPointerDown={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
@@ -1031,11 +1162,23 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
     onDragOver={handleDragOver}
     onDragLeave={handleDragLeave}
     onDrop={handleDrop}
-    onPointerDown={event => event.stopPropagation()} onWheel={event => event.stopPropagation()} onPaste={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyDown={event => {
+    onPointerDown={event => {
+      event.stopPropagation()
+      if (layerMenu !== null) setLayerMenu(null)
+    }} onWheel={event => {
+      event.stopPropagation()
+      if (layerMenu !== null) setLayerMenu(null)
+    }} onPaste={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyDown={event => {
     event.stopPropagation()
     // The nested gallery picker owns Escape/Tab/shortcuts while it is open.
     if (pickerOpen) return
-    if (event.key === 'Escape') { event.preventDefault(); void close(); return }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (layerMenu !== null) { setLayerMenu(null); return }
+      if (editingLayerRef.current !== null) { finishLayerRename(false); return }
+      void close()
+      return
+    }
     if (event.key === 'Tab') {
       const items = [...(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]') ?? [])]
       const first = items[0]
@@ -1173,7 +1316,7 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
         </div>
         <aside className={css.inspector}>
           <strong>{tt('poster.layers')}</strong>
-          <div className={css.layerList}>
+          <div className={css.layerList} onScroll={() => { if (layerMenu !== null) setLayerMenu(null) }}>
             {[...document.layers].reverse().map(layer => {
               const shown = layer.visible !== false
               const dragging = draggingLayerId === layer.id
@@ -1184,6 +1327,8 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
                 data-active={layer.id === selectedId ? '' : undefined}
                 data-dragging={dragging ? '' : undefined}
                 data-drag-over={dropPlacement}
+                data-editing={editingLayerId === layer.id ? '' : undefined}
+                onContextMenu={event => openLayerMenu(event, layer.id)}
                 onDragOver={event => {
                   if (busy || draggingLayerId === null || draggingLayerId === layer.id) return
                   event.preventDefault()
@@ -1212,7 +1357,28 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
                 <button type="button" className={css.layerVisibility} aria-pressed={shown} aria-label={tt(shown ? 'workbench.hide' : 'workbench.show')} title={tt(shown ? 'workbench.hide' : 'workbench.show')} disabled={busy} onClick={() => patch({ ...layer, visible: !shown })}>
                   {shown ? <Eye size={14} /> : <EyeOff size={14} />}
                 </button>
-                <button
+                {editingLayerId === layer.id ? <input
+                  ref={renameInputRef}
+                  type="text"
+                  className={css.layerRenameInput}
+                  aria-label={tt('workbench.name')}
+                  maxLength={200}
+                  value={layerNameDraft}
+                  onChange={event => setLayerNameDraft(event.currentTarget.value)}
+                  onClick={event => event.stopPropagation()}
+                  onDoubleClick={event => event.stopPropagation()}
+                  onBlur={() => finishLayerRename(true)}
+                  onKeyDown={event => {
+                    event.stopPropagation()
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      finishLayerRename(true)
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault()
+                      finishLayerRename(false)
+                    }
+                  }}
+                /> : <button
                   type="button"
                   className={css.layerSelect}
                   draggable={!busy}
@@ -1227,13 +1393,28 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
                   }}
                   onDragEnd={() => { setDraggingLayerId(null); setLayerDropTarget(null) }}
                   onClick={() => setSelectedId(layer.id)}
+                  onDoubleClick={event => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    startLayerRename(layer.id)
+                  }}
                   title={layerLabel(layer)}
-                >{layerLabel(layer)}</button>
+                >{layerLabel(layer)}</button>}
+                <button
+                  type="button"
+                  className={css.layerDelete}
+                  aria-label={tt('workbench.deleteLayer')}
+                  title={tt('workbench.deleteLayer')}
+                  disabled={busy}
+                  onClick={() => deleteLayerById(layer.id)}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                </button>
               </div>
             })}
           </div>
           <small>{tt('workbench.reorderHint')}</small>
-          <small>{document.background === undefined ? tt('workbench.noBaseHint') : tt('poster.backgroundFixed')}</small>
+          <small>{document.layers.length === 0 ? tt('workbench.noBaseHint') : tt('workbench.layersHint')}</small>
           {selected !== undefined ? <fieldset className={css.controls} disabled={busy}>
             <label>{tt('workbench.name')}<input aria-label={tt('workbench.name')} maxLength={200} value={selected.name ?? layerLabel(selected)} onChange={event => patch({ ...selected, name: event.target.value })} /></label>
             {selected.type === 'text' ? <>
@@ -1263,7 +1444,6 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
               <button type="button" onClick={() => centerLayer(selected)}>{tt('workbench.center')}</button>
               {selected.type === 'image' ? <button type="button" onClick={() => resetImageLayer(selected)}>{tt('workbench.originalSize')}</button> : null}
             </div>
-            <button type="button" onClick={() => { commit({ ...document, layers: document.layers.filter(layer => layer.id !== selected.id) }); setSelectedId(null) }}>{tt('poster.delete')}</button>
             <small className={css.hint}>{tt('workbench.nudgeHint')}</small>
           </fieldset> : <p>{tt('poster.selectHint')}</p>}
         </aside>
@@ -1281,6 +1461,26 @@ export function LayerWorkbench({ api, instanceId, asset, initialAssets = [], rec
         </div>
       </div> : null}
     </section>
+    {layerMenu !== null ? (() => {
+      const menuLayer = document.layers.find(layer => layer.id === layerMenu.layerId)
+      if (menuLayer === undefined) return null
+      return <div
+        className={css.layerMenu}
+        role="menu"
+        aria-label={tt('workbench.layerMenu')}
+        style={{ left: layerMenu.x, top: layerMenu.y }}
+        onPointerDown={event => event.stopPropagation()}
+        onWheel={event => event.stopPropagation()}
+        onContextMenu={event => event.preventDefault()}
+      >
+        <button type="button" role="menuitem" autoFocus onClick={() => startLayerRename(menuLayer.id)}>
+          <Pencil size={14} aria-hidden="true" />{tt('workbench.renameLayer')}
+        </button>
+        <button type="button" role="menuitem" className={css.layerMenuDanger} onClick={() => deleteLayerById(menuLayer.id)}>
+          <Trash2 size={14} aria-hidden="true" />{tt('workbench.deleteLayer')}
+        </button>
+      </div>
+    })() : null}
     {pickerOpen ? <div
       ref={pickerHostRef}
       onKeyDown={event => {

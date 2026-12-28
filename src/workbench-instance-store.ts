@@ -17,6 +17,7 @@ import { isRecipeAssetRef } from './poster.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 import {
   MAX_WORKBENCH_LAYERS, appendWorkbenchImageAssets, createEmptyWorkbenchDocument, isWorkbenchDocument,
+  promoteWorkbenchBackground,
   summarizeWorkbenchInstance, type WorkbenchDocument,
 } from './workbench.ts'
 
@@ -140,7 +141,7 @@ export class WorkbenchInstanceStore {
   async create(title = DEFAULT_WORKBENCH_INSTANCE_TITLE, workbench?: WorkbenchDocument): Promise<WorkbenchInstanceDocument> {
     return serialize(async () => {
       if (workbench !== undefined && !isWorkbenchDocument(workbench)) throw new Error('malformed workbench document')
-      const recipe = workbench ?? createEmptyWorkbenchDocument()
+      const recipe = promoteWorkbenchBackground(workbench ?? createEmptyWorkbenchDocument())
       const id = randomUUID()
       const now = Date.now()
       const instance: WorkbenchInstanceDocument = {
@@ -161,12 +162,20 @@ export class WorkbenchInstanceStore {
 
   async read(id: string): Promise<WorkbenchInstanceDocument | undefined> {
     const value = await readJson(this.pagePath(id))
-    return isWorkbenchInstanceDocument(value) ? value : undefined
+    if (!isWorkbenchInstanceDocument(value)) return undefined
+    // Old instances stored their first picture as a fixed background. Promote
+    // it on every read so the host append path, conflict merges and the editor
+    // all see the same editable bottom layer before the next save rewrites it.
+    return { ...value, workbench: promoteWorkbenchBackground(value.workbench) }
   }
 
   async save(document: WorkbenchInstanceDocument, expectedRevision?: number): Promise<WorkbenchInstanceDocument> {
     return serialize(async () => {
       if (!isWorkbenchInstanceDocument(document)) throw new Error('malformed workbench instance')
+      const normalized: WorkbenchInstanceDocument = {
+        ...document,
+        workbench: promoteWorkbenchBackground(document.workbench),
+      }
       const current = await this.read(document.id)
       // Saving a removed instance must fail instead of silently resurrecting it
       // while an autosave request was still in flight during deletion.
@@ -175,9 +184,9 @@ export class WorkbenchInstanceStore {
         throw new WorkbenchInstanceConflictError()
       }
       const next: WorkbenchInstanceDocument = {
-        ...document,
-        title: document.title.trim() || DEFAULT_WORKBENCH_INSTANCE_TITLE,
-        revision: Math.max(current?.revision ?? 0, document.revision) + 1,
+        ...normalized,
+        title: normalized.title.trim() || DEFAULT_WORKBENCH_INSTANCE_TITLE,
+        revision: Math.max(current?.revision ?? 0, normalized.revision) + 1,
         updatedAt: Date.now(),
       }
       await writeJsonAtomic(this.pagePath(next.id), next)

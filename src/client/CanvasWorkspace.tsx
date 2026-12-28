@@ -4312,6 +4312,10 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     .map(nodeId => nodeById.get(nodeId))
     .filter((node): node is CanvasNode => node !== undefined && node.type === 'image' && usableAsset(node) !== undefined), [nodeById, selectedIds])
   const toolboxBase = toolboxImages[0]
+  const toolboxLinkedInstanceId = toolboxBase === undefined ? undefined : nodeMetadata(toolboxBase)?.instanceId
+  const toolboxLinkedInstance = toolboxLinkedInstanceId === undefined
+    ? undefined
+    : workbenchInstances.find(instance => instance.id === toolboxLinkedInstanceId)
   /** The file node whose full-screen reader is open, with its asset resolved. */
   const filePreviewNode = useMemo(() => {
     if (filePreviewNodeId === null) return undefined
@@ -5738,9 +5742,16 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       <p className={css.toolboxBaseHint} data-ready={toolboxBase === undefined ? undefined : ''}>
         {toolboxBase === undefined
           ? tt('toolbox.blankHint')
-          : toolboxImages.length > 1
-            ? tt('toolbox.baseMany', { name: toolboxBase.title || tt('poster.logo'), count: toolboxImages.length - 1 })
-            : tt('toolbox.baseLabel', { name: toolboxBase.title || tt('poster.logo') })}
+          : toolboxLinkedInstanceId !== undefined
+            ? toolboxImages.length > 1
+              ? tt('toolbox.linkedMany', {
+                  title: toolboxLinkedInstance?.title.trim() || tt('workbench.instance.untitled'),
+                  count: toolboxImages.length - 1,
+                })
+              : tt('toolbox.linkedLabel', { title: toolboxLinkedInstance?.title.trim() || tt('workbench.instance.untitled') })
+            : toolboxImages.length > 1
+              ? tt('toolbox.baseMany', { name: toolboxBase.title || tt('poster.logo'), count: toolboxImages.length })
+              : tt('toolbox.baseLabel', { name: toolboxBase.title || tt('poster.logo') })}
       </p>
     </div> : null}
 
@@ -5757,6 +5768,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         instanceId={linkedInstanceId}
         asset={asset}
         initialAssets={target.extraAssets}
+        preferExistingInstance={target.nodeId !== undefined && target.fresh !== true}
         recipe={source === undefined ? undefined : workbenchRecipeFrom(nodeMetadata(source))}
         onInstanceLinked={nextInstanceId => {
           if (source === undefined || target.fresh === true) return
