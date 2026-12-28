@@ -21,3 +21,11 @@ distributed in this package.
 Third-party packages declared in `package.json` (for example
 `@deepseek-ai/schemastery` and `lucide-react`) remain under their respective
 licenses and are not relicensed by this project.
+
+## Toolbox icon
+
+The canvas dock's toolbox glyph is derived from the white transparent
+`toolbox.png` icon by **delapouite** on
+[game-icons.net](https://game-icons.net/), licensed under
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The plugin uses its
+alpha silhouette as a `currentColor` mask so the icon follows the active theme.

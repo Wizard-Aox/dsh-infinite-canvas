@@ -31,9 +31,10 @@ import { addTempUploads, listTempUploads, readTempUpload, removeTempUploads } fr
 import type { GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryImagesAction, GalleryPlacement, TempUploadedImage } from './protocol.ts'
 import { GALLERY_IMAGE_TITLE_LIMIT } from './protocol.ts'
 import { baseMime, canvasStore, CanvasConflictError, MAX_CANVAS_FILE_BYTES, mimeFromFileName, safeFileName, type CanvasFileInput, type CanvasImageInput, type CanvasStore } from './canvas-store.ts'
+import { WorkbenchInstanceCapacityError, WorkbenchInstanceConflictError, WorkbenchInstanceStore, workbenchInstanceStore } from './workbench-instance-store.ts'
 import { buildFilePreview } from './file-preview.ts'
 import { IMAGE_PRESETS } from './presets.ts'
-import { CANVAS_API, CANVAS_SKILL_API, DATA_FOLDER_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, USAGE_API, isChannelProtocolPreference, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView } from './protocol.ts'
+import { CANVAS_API, CANVAS_SKILL_API, DATA_FOLDER_API, GALLERY_API, GENERATE_API, HISTORY_API, IMAGEGEN_SETTINGS_NAMESPACE, IMAGE_MODEL_API, PRESETS_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, SETTINGS_API, SUBSCRIPTION_API, SUBSCRIPTION_PROVIDERS, TASK_API, TEMP_UPLOAD_API, USAGE_API, WORKBENCH_INSTANCE_API, isChannelProtocolPreference, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type ReversePromptResult, type CanvasAssetRef, type CanvasDocument, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type GeneratedImage, type GenerateRequest, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type ModelMapping, type PresetProviderView, type WorkbenchInstanceDocument } from './protocol.ts'
 
 /** Cap on JSON request bodies (settings ops and generate payloads are small). */
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024
@@ -137,6 +138,8 @@ export interface ImageGenRoutesDeps {
   }
   /** Overrideable canvas backend, primarily for host integration tests. */
   canvas?: CanvasBackend
+  /** Overrideable workbench-instance backend, primarily for host integration tests. */
+  instances?: WorkbenchInstanceStore
   /** Browser mirror for the Agent canvas tools (absent on non-GUI hosts). */
   presence?: CanvasPresence
   /** Shared host queue, used by Agent tools and browser task endpoints. */
@@ -592,6 +595,7 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
     readImage: readGalleryImage,
   }
   const canvas = deps.canvas ?? canvasStore
+  const instances = deps.instances ?? workbenchInstanceStore
   const resolvePrompt: (override?: PromptEndpointOverride) => PromptEndpoint = deps.resolvePrompt
     ?? (() => ({ apiUrl: '', apiKey: '', model: '', origin: 'none' }))
   const resolveImageModels = deps.resolveImageModels ?? (() => normalizeImageModels(undefined))
@@ -1564,6 +1568,126 @@ export function makeRoutes(deps: ImageGenRoutesDeps): WebRoute[] {
         }
         try { writeJson(res, 200, { ok: true, projects: await canvas.setFavorite(id, favorite) }) }
         catch (error) { writeJson(res, 200, { ok: false, code: 'canvas-favorite-failed', message: messageOf(error) }) }
+      },
+    },
+    // ------------------------------------------- workbench instance list
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.list,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        try { writeJson(res, 200, { ok: true, instances: await instances.list() }) }
+        catch (error) { writeJson(res, 200, { ok: false, code: 'workbench-instance-failed', message: messageOf(error) }) }
+      },
+    },
+    // ----------------------------------------- workbench instance create
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.create,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const title = typeof body?.title === 'string' ? body.title : undefined
+        const workbench = body?.workbench as import('./workbench.ts').WorkbenchDocument | undefined
+        try {
+          writeJson(res, 200, { ok: true, instance: await instances.create(title, workbench) })
+        } catch (error) {
+          writeJson(res, 200, { ok: false, code: 'workbench-instance-failed', message: messageOf(error) })
+        }
+      },
+    },
+    // ------------------------------------------- workbench instance read
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.read,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const id = typeof body?.id === 'string' ? body.id : ''
+        const instance = id === '' ? undefined : await instances.read(id)
+        if (instance === undefined) {
+          writeJson(res, 200, { ok: false, code: 'not-found', message: '实例不存在' })
+        } else {
+          writeJson(res, 200, { ok: true, instance })
+        }
+      },
+    },
+    // ------------------------------------------- workbench instance save
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.save,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const instance = body?.instance as WorkbenchInstanceDocument | undefined
+        const expectedRevision = typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined
+        if (instance === undefined || typeof instance !== 'object') {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'workbench instance is required' })
+          return
+        }
+        try {
+          writeJson(res, 200, { ok: true, instance: await instances.save(instance, expectedRevision) })
+        } catch (error) {
+          const code = error instanceof WorkbenchInstanceConflictError ? error.code : 'workbench-instance-failed'
+          writeJson(res, 200, { ok: false, code, message: messageOf(error) })
+        }
+      },
+    },
+    // ----------------------------------------- workbench instance remove
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.remove,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const id = typeof body?.id === 'string' ? body.id : ''
+        if (id === '') {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'instance id is required' })
+          return
+        }
+        try { writeJson(res, 200, { ok: true, instances: await instances.remove(id) }) }
+        catch (error) { writeJson(res, 200, { ok: false, code: 'workbench-instance-failed', message: messageOf(error) }) }
+      },
+    },
+    // --------------------------------------- workbench instance favorite
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.favorite,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const id = typeof body?.id === 'string' ? body.id.trim() : ''
+        const favorite = body?.favorite === true
+        if (id === '') {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'instance id is required' })
+          return
+        }
+        try { writeJson(res, 200, { ok: true, instances: await instances.setFavorite(id, favorite) }) }
+        catch (error) { writeJson(res, 200, { ok: false, code: 'workbench-instance-favorite-failed', message: messageOf(error) }) }
+      },
+    },
+    // ----------------------------------------- workbench instance append
+    {
+      kind: 'exact',
+      path: WORKBENCH_INSTANCE_API.append,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = await readJsonBody(req)
+        const id = typeof body?.id === 'string' ? body.id.trim() : ''
+        const assets = Array.isArray(body?.assets) ? body.assets as CanvasAssetRef[] : undefined
+        if (id === '' || assets === undefined) {
+          writeJson(res, 200, { ok: false, code: 'bad-request', message: 'instance id and assets are required' })
+          return
+        }
+        try {
+          const result = await instances.appendAssets(id, assets)
+          writeJson(res, 200, { ok: true, instance: result.instance, addedLayerIds: result.addedLayerIds })
+        } catch (error) {
+          const code = error instanceof WorkbenchInstanceCapacityError || error instanceof WorkbenchInstanceConflictError
+            ? error.code
+            : 'workbench-instance-append-failed'
+          writeJson(res, 200, { ok: false, code, message: messageOf(error) })
+        }
       },
     },
     // ------------------------------------------------ canvas asset upload

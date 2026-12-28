@@ -39,7 +39,8 @@ export const MAX_POSTER_LAYERS = 40
 export const MAX_POSTER_SIDE = 4096
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const positive = (value: unknown): value is number => finite(value) && value > 0 && value <= MAX_POSTER_SIDE
-const assetRef = (value: unknown): value is CanvasAssetRef => {
+/** Immutable host-asset reference shared by local recipes (poster / workbench). */
+export const isRecipeAssetRef = (value: unknown): value is CanvasAssetRef => {
   if (value === null || typeof value !== 'object') return false
   const asset = value as CanvasAssetRef
   // Recipes may only point at immutable host canvas assets, never inline bytes or remote URLs.
@@ -54,13 +55,13 @@ export function isPosterDocument(value: unknown): value is PosterDocument {
   const poster = value as PosterDocument
   if (poster.version !== 1 || !positive(poster.width) || !positive(poster.height)
     || !Number.isInteger(poster.width) || !Number.isInteger(poster.height)
-    || !assetRef(poster.background) || !Array.isArray(poster.layers) || poster.layers.length > MAX_POSTER_LAYERS) return false
+    || !isRecipeAssetRef(poster.background) || !Array.isArray(poster.layers) || poster.layers.length > MAX_POSTER_LAYERS) return false
   const ids = new Set<string>()
   return poster.layers.every(layer => {
     if (layer === null || typeof layer !== 'object' || typeof layer.id !== 'string' || layer.id.length === 0 || layer.id.length > 100 || ids.has(layer.id)) return false
     ids.add(layer.id)
     if (!finite(layer.x) || !finite(layer.y) || layer.x < 0 || layer.y < 0 || layer.x >= poster.width || layer.y >= poster.height || !positive(layer.width) || layer.width > poster.width) return false
-    if (layer.type === 'image') return positive(layer.height) && layer.height <= poster.height && assetRef(layer.asset)
+    if (layer.type === 'image') return positive(layer.height) && layer.height <= poster.height && isRecipeAssetRef(layer.asset)
     return layer.type === 'text' && typeof layer.text === 'string' && layer.text.length <= 4000
       && finite(layer.fontSize) && layer.fontSize >= 8 && layer.fontSize <= 512
       && ['sans-serif', 'serif', 'monospace'].includes(layer.fontFamily)

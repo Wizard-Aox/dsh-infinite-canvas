@@ -1163,6 +1163,85 @@
   background: var(--dsw-alias-border-l1);
 }
 
+/* game-icons.net toolbox.png is a white transparent PNG; render its alpha as a
+   currentColor mask so active/inactive and light/dark themes stay consistent. */
+.toolboxGlyph {
+  display: inline-block;
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+/* Dock-anchored popover listing local, deterministic tools. One entry today:
+   the layer workbench. Keeping the shell separate lets later tools plug in
+   without lengthening the bottom dock. */
+.toolboxPanel {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  z-index: 45;
+  width: min(308px, calc(100vw - 24px));
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 96%, transparent);
+  box-shadow: 0 16px 40px rgb(15 23 42 / 20%);
+  backdrop-filter: blur(10px);
+  color: var(--dsw-alias-label-primary);
+  text-align: left;
+}
+
+.toolboxHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 4px 8px;
+}
+
+.toolboxHeader strong { font-size: 13px; }
+.toolboxHeader small { color: var(--dsw-alias-label-secondary); font-size: 11px; white-space: nowrap; }
+
+.toolboxTool {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, var(--dsw-alias-border-l2));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-2));
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.toolboxTool:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-2)); }
+.toolboxTool:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.toolboxTool:disabled { opacity: .48; cursor: default; }
+
+.toolboxToolIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 9px;
+  color: var(--dsw-alias-brand-primary);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
+}
+
+.toolboxToolText { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.toolboxToolText strong { font-size: 13px; }
+.toolboxToolText small { color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.45; }
+.toolboxBaseHint { margin: 8px 4px 1px; color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.toolboxBaseHint[data-ready] { color: var(--dsw-alias-label-primary); }
+
 /* ------------------------------------------------- floating composer */
 
 .composer {
@@ -1700,6 +1779,43 @@
 
 .contextMenu button:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .contextMenu button[data-danger] { color: var(--dsw-alias-label-error); }
+
+/* "Add to…" flyout: the trigger expands a second-level destination menu. */
+.contextSubmenu {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.contextSubmenuArrow {
+  margin-left: auto;
+  flex: none;
+  transition: transform .12s ease;
+}
+
+.contextSubmenu button[aria-expanded="true"] .contextSubmenuArrow {
+  transform: rotate(90deg);
+}
+
+.contextSubmenuMenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 6px);
+  z-index: 1;
+  min-width: 164px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 11px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 96%, transparent);
+  box-shadow: 0 16px 40px rgb(15 23 42 / 20%);
+}
+
+.contextSubmenuMenu[data-side="left"] {
+  left: auto;
+  right: calc(100% + 6px);
+}
 
 /* ---------------------------------------------------------- error toast */
 
@@ -3937,6 +4053,56 @@
   flex: none;
 }
 
+/* "Add to…" sits in the footer and opens upward, leaving the grid visible. */
+.imageManagerAddTo {
+  position: relative;
+  display: flex;
+}
+
+.imageManagerAddTo > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.imageManagerAddToMenu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 2;
+  min-width: 164px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 14px 36px rgb(15 23 42 / 28%);
+}
+
+.imageManagerAddToMenu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.imageManagerAddToMenu button:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
 .managerButton,
 .managerButtonPrimary {
   height: 32px;
@@ -4180,12 +4346,14 @@
 .imageManagerContextScrim {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  /* Above the layer-workbench modal: gallery context menus must stay usable
+     when the manager is opened as its layer picker. */
+  z-index: 100100;
 }
 
 .imageManagerContextMenu {
   position: fixed;
-  z-index: 101;
+  z-index: 100101;
   min-width: 184px;
   padding: 5px;
   display: flex;
@@ -4218,6 +4386,36 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.imageManagerContextGroup {
+  display: flex;
+  flex-direction: column;
+}
+
+.imageManagerContextMore {
+  margin-left: auto;
+  flex: none;
+}
+
+.imageManagerContextSubmenu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 1px 0 3px 17px;
+  padding-left: 6px;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+}
+
+.imageManagerContextSubmenu button {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: 12px;
+}
+
+.imageManagerContextMenu button:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
 .imageManagerContextMenu button.imageManagerContextDanger {
   color: #e87878;
 }
@@ -4230,7 +4428,7 @@
 .imageManagerPreviewOverlay {
   position: fixed;
   inset: 0;
-  z-index: 102;
+  z-index: 100102;
   display: flex;
   align-items: center;
   justify-content: center;

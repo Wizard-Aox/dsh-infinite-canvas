@@ -79,7 +79,8 @@ const clientConfig: UserConfig = {
   platform: 'browser',
   dts: false,
   sourcemap: true,
-  loader: { '.webp': 'dataurl' },
+  // Toolbox PNG is inlined as a data URL and used as a currentColor mask.
+  loader: { '.webp': 'dataurl', '.png': 'dataurl' },
   clean: false,
   deps: {
     // Platform modules resolve from the injected require (loader module

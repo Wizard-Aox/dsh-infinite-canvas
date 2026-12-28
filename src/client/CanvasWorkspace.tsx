@@ -8,18 +8,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Bold, ChevronDown, Copy, Download, Eraser, FileText as FileTextIcon, FolderX, Hand, Image as ImageIcon,
+  Bold, ChevronDown, ChevronRight, Copy, Download, Eraser, FileText as FileTextIcon, FolderX, Hand, Image as ImageIcon,
   Layers, Map as MapIcon, Maximize, Maximize2, MessageSquare, MousePointer2, Palette, Pencil, PencilLine, Plus, Redo2, Scissors, SendHorizonal, Sparkles, Star,
   SquareDashedMousePointer, Trash2, Type, Undo2, Upload, Wand2, Wallpaper, X,
 } from 'lucide-react'
 import type { CanvasAnnotation, CanvasAssetRef, CanvasConnection, CanvasDocument, CanvasFileKind, CanvasLayerInfo, CanvasLayerPlanItem, CanvasNode, CanvasRect, CanvasSkillConfigApplyResult, CanvasSkillConfigField, CanvasSkillConfigSaveResult, CanvasSkillConfigStep, CanvasSkillConfigView, CanvasSkillDescriptor, CanvasSkillLibrary, CanvasSkillOutput, CanvasSkillRunRequest, CanvasSkillTask, CanvasSketchStroke, GenerateRequest, GenerationTask, HistoryEntry } from '../protocol.ts'
 import type { ImageGenApi } from './api.ts'
-import type { CanvasAgentCommand, CanvasNodeMetadata } from '../protocol.ts'
+import type { CanvasAgentCommand, CanvasNodeMetadata, WorkbenchInstanceSummary } from '../protocol.ts'
 import { EDIT_REFERENCE_LIMIT, upstreamEditReferenceLimit } from '../edit-reference-policy.ts'
 import { mergeCanvasDocuments, visibleCanvasNodes } from '../canvas-commands.ts'
+import { summarizeWorkbenchInstance, workbenchRecipeFrom } from '../workbench.ts'
 import { activeImageGenLanguage, errorMessage, tt } from './helpers.ts'
 import { autoRemoveBackground, canvasToDataUrl, compositeAnnotatedResult, containRect, cropRaster, drawAnnotation, loadRaster, rectBetween, transparencyRatio } from './image-ops.ts'
-import { PosterEditor } from './PosterEditor.tsx'
+import { LayerWorkbench } from './LayerWorkbench.tsx'
 import { MaskEditor } from './MaskEditor.tsx'
 import { compositeMaskedResult } from './image-ops.ts'
 import { ModelPicker, type ModelPickerValue } from './ModelPicker.tsx'
@@ -32,6 +33,7 @@ import { DotFieldBackground, DotGridBackground, FaultyTerminalBackground, Floati
 import { Select } from './Select.tsx'
 import { CanvasConversationPicker, type CanvasReferenceTarget } from './CanvasConversationPicker.tsx'
 import type { CanvasConversationBridge } from './canvas-conversation.ts'
+import toolboxIcon from './assets/toolbox.png'
 import css from './canvas-workspace.module.css'
 
 type CanvasTool = 'select' | 'pan'
@@ -248,6 +250,20 @@ type ContextMenuState =
   | { type: 'canvas'; screen: Point; world: Point }
   | { type: 'node'; screen: Point; nodeId: string }
   | { type: 'connection'; screen: Point; connectionId: string }
+
+/** One open local layer-workbench session. A node target can be reopened from
+ *  its editable recipe; a gallery target only has imported immutable assets.
+ *  With neither node nor base the toolbox opens a blank transparent workbench. */
+interface WorkbenchTarget {
+  canvasId: string
+  base?: CanvasAssetRef
+  /** Existing canvas image used to anchor placement / reopen its recipe. */
+  nodeId?: string
+  /** Additional selected images appended as layers before any recipe layers. */
+  extraAssets?: CanvasAssetRef[]
+  /** Explicit "new instance" action: seed a fresh instance even if the node is already linked. */
+  fresh?: boolean
+}
 
 type ProjectSummary = Awaited<ReturnType<ImageGenApi['canvasList']>>[number]
 
@@ -504,6 +520,39 @@ function freeColumnX(source: CanvasNode, nodes: CanvasNode[], columnHeight: numb
   return Math.round(x)
 }
 
+/**
+ * Closest non-overlapping top-left to the viewport centre for a result with no
+ * source node (for example a workbench started from the gallery). Trying the
+ * centre first preserves the familiar "lands in front of me" behaviour, then
+ * expands in rings with a small breathing gap instead of covering a config or
+ * template node on the canvas.
+ */
+function freeSpotNear(center: Point, width: number, height: number, nodes: readonly CanvasNode[]): Point {
+  const base = { x: Math.round(center.x - width / 2), y: Math.round(center.y - height / 2) }
+  const padding = 24
+  const clashes = (x: number, y: number): boolean => nodes.some(node =>
+    x < node.x + node.width + padding && x + width > node.x - padding
+    && y < node.y + node.height + padding && y + height > node.y - padding)
+  if (!clashes(base.x, base.y)) return base
+  const stepX = width + NODE_GAP
+  const stepY = height + NODE_GAP
+  for (let ring = 1; ring <= 6; ring += 1) {
+    const candidates: Point[] = [
+      { x: base.x + ring * stepX, y: base.y },
+      { x: base.x - ring * stepX, y: base.y },
+      { x: base.x, y: base.y + ring * stepY },
+      { x: base.x, y: base.y - ring * stepY },
+      { x: base.x + ring * stepX, y: base.y + ring * stepY },
+      { x: base.x - ring * stepX, y: base.y + ring * stepY },
+      { x: base.x + ring * stepX, y: base.y - ring * stepY },
+      { x: base.x - ring * stepX, y: base.y - ring * stepY },
+    ]
+    const free = candidates.find(candidate => !clashes(candidate.x, candidate.y))
+    if (free !== undefined) return free
+  }
+  return base
+}
+
 /** Inline style for a text node's content, honoring size/color/weight. */
 function textStyleOf(node: CanvasNode): { fontSize: number; color?: string; fontWeight?: number } {
   const metadata = nodeMetadata(node)
@@ -557,7 +606,7 @@ function rasterizeSketch(strokes: CanvasSketchStroke[], boardWidth: number, boar
   return { dataUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height }
 }
 
-type ToolbarIconName = 'new' | 'rename' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled' | 'chat'
+type ToolbarIconName = 'new' | 'rename' | 'select' | 'pan' | 'image' | 'text' | 'file' | 'sketch' | 'eraser' | 'trash' | 'undo' | 'redo' | 'fit' | 'minimap' | 'background' | 'download' | 'duplicate' | 'sparkle' | 'send' | 'close' | 'deleteProject' | 'annotate' | 'removeBg' | 'layers' | 'bold' | 'color' | 'skill' | 'upload' | 'expand' | 'favorite' | 'favoriteFilled' | 'chat' | 'toolbox'
 
 /** Lucide icons (stroke matches the DSH line style); one shared component so
  *  every dock/toolbar icon comes from the same well-drawn set. */
@@ -596,6 +645,7 @@ function ToolbarIcon({ name, size = 16 }: { name: ToolbarIconName; size?: number
     case 'favorite': return <Star {...common} />
     case 'favoriteFilled': return <Star {...common} fill="currentColor" />
     case 'chat': return <MessageSquare {...common} />
+    case 'toolbox': return <span className={css.toolboxGlyph} style={{ width: size, height: size, WebkitMaskImage: `url("${toolboxIcon}")`, maskImage: `url("${toolboxIcon}")` }} aria-hidden="true" />
   }
 }
 
@@ -1474,16 +1524,22 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const [marquee, setMarquee] = useState<MarqueeState | null>(null)
   const [connecting, setConnecting] = useState<ConnectState | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  /** Which "Add to…" child list is expanded inside the current context menu. */
+  const [contextSubmenu, setContextSubmenu] = useState<string | null>(null)
   const [referenceTarget, setReferenceTarget] = useState<CanvasReferenceTarget | null>(null)
   const [createMenu, setCreateMenu] = useState<{ screen: Point; world: Point } | null>(null)
   const [nodeAddMenu, setNodeAddMenu] = useState<{ nodeId: string; nodeType: CanvasNode['type']; screen: Point } | null>(null)
   const [minimapOpen, setMinimapOpen] = useState(readMinimapOpen)
   const [pickerOpen, setPickerOpen] = useState(false)
-  const [posterTarget, setPosterTarget] = useState<{ canvasId: string; nodeId: string } | null>(null)
+  const [workbenchTarget, setWorkbenchTarget] = useState<WorkbenchTarget | null>(null)
+  const [workbenchInstances, setWorkbenchInstances] = useState<WorkbenchInstanceSummary[]>([])
   const [maskTargetId, setMaskTargetId] = useState<string | null>(null)
-  const posterOpenRef = useRef(false)
-  posterOpenRef.current = posterTarget !== null
+  const workbenchOpenRef = useRef(false)
+  workbenchOpenRef.current = workbenchTarget !== null
+  /** Dock-anchored toolbox popover. Null means closed. */
+  const [toolboxAnchor, setToolboxAnchor] = useState<Point | null>(null)
   const [backgroundMenu, setBackgroundMenu] = useState<Point | null>(null)
+  useEffect(() => { setContextSubmenu(null) }, [contextMenu])
   const menuCloseTimer = useRef<number | null>(null)
   const clearMenuCloseTimer = (): void => {
     if (menuCloseTimer.current !== null) { window.clearTimeout(menuCloseTimer.current); menuCloseTimer.current = null }
@@ -1495,6 +1551,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   /** Open the background dock menu anchored to its button (root-relative). */
   const openDockMenu = useCallback((button: HTMLElement): void => {
     clearMenuCloseTimer()
+    setToolboxAnchor(null)
     const bounds = button.getBoundingClientRect()
     const rootRect = rootRef.current?.getBoundingClientRect()
     const screen: Point = { x: bounds.left + bounds.width / 2 - (rootRect?.left ?? 0), y: bounds.top - (rootRect?.top ?? 0) }
@@ -1669,6 +1726,40 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const rootRef = useRef<HTMLElement>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
   const documentRef = useRef<CanvasDocument | null>(null)
+  /** Refresh the workbench instance list shown by the external "添加到…" menus. */
+  const refreshWorkbenchInstances = useCallback(async (): Promise<WorkbenchInstanceSummary[]> => {
+    try {
+      const list = await api.instanceList()
+      setWorkbenchInstances(list)
+      return list
+    } catch {
+      // The workbench itself will surface persistence errors; external menus can
+      // stay with the last known list when the instance index is unavailable.
+      return []
+    }
+  }, [api])
+  /** External append: assets become new workbench layers without opening the modal. */
+  const appendAssetsToInstance = useCallback(async (instanceId: string, assets: CanvasAssetRef[]): Promise<void> => {
+    if (assets.length === 0) return
+    const result = await api.instanceAppend(instanceId, assets)
+    setWorkbenchInstances(previous => {
+      const favorite = previous.find(item => item.id === result.instance.id)?.favorite === true
+      return [summarizeWorkbenchInstance(result.instance, favorite), ...previous.filter(item => item.id !== result.instance.id)]
+    })
+    const title = result.instance.title.trim() || tt('workbench.instance.untitled')
+    setNotice(tt('workbench.instance.added', { count: result.addedLayerIds.length, title }))
+  }, [api])
+  useEffect(() => {
+    void refreshWorkbenchInstances()
+    const onFocus = (): void => { void refreshWorkbenchInstances() }
+    window.addEventListener('focus', onFocus)
+    return () => { window.removeEventListener('focus', onFocus) }
+  }, [refreshWorkbenchInstances])
+  useEffect(() => {
+    // Menus are computed at render time, so fetch fresh instance names/titles
+    // whenever the gallery picker or a node context menu opens.
+    if (pickerOpen || contextMenu?.type === 'node') void refreshWorkbenchInstances()
+  }, [pickerOpen, contextMenu, refreshWorkbenchInstances])
   const selectedIdsRef = useRef<Set<string>>(selectedIds)
   const dragRef = useRef<NodeDragState | null>(null)
   const panRef = useRef<PanState | null>(null)
@@ -2276,7 +2367,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
 
   const openSkillMenu = useCallback((node: CanvasNode, anchor: { x: number; y: number }): void => {
     if (!selectedIdsRef.current.has(node.id)) setSelectedIds(new Set([node.id]))
-    setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setNodeAddMenu(null)
+    setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setToolboxAnchor(null); setNodeAddMenu(null)
     setSkillMenu({ screen: anchor, nodeId: node.id })
     void loadSkillCatalog()
   }, [loadSkillCatalog])
@@ -3761,7 +3852,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     const isEditingTarget = (target: EventTarget | null): boolean => matchesSelector(target, 'input, textarea, select, [data-dsh-select], [data-dsh-select-menu], [contenteditable="true"]')
 
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (posterOpenRef.current) return
+      if (workbenchOpenRef.current) return
       if (event.key === 'Control') setCtrlPressed(true)
       if (event.code === 'Space' && !isEditingTarget(event.target)) {
         event.preventDefault()
@@ -3770,7 +3861,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
       if (documentRef.current === null) return
       const mod = event.ctrlKey || event.metaKey
       if (event.key === 'Escape') {
-        setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setNodeAddMenu(null)
+        setContextMenu(null); setCreateMenu(null); setBackgroundMenu(null); setToolboxAnchor(null); setNodeAddMenu(null)
         setColorPickerNodeId(null)
         // Esc leaves the 标注 tool first, then clears the selection.
         if (annotateNodeId !== null) { setAnnotateNodeId(null); setAnnotationDraft(null); return }
@@ -3819,7 +3910,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     }
     const onBlur = (): void => { setSpacePressed(false); setCtrlPressed(false) }
     const onPaste = (event: ClipboardEvent): void => {
-      if (posterOpenRef.current) return
+      if (workbenchOpenRef.current) return
       if (isEditingTarget(event.target)) return
       const files = [...(event.clipboardData?.files ?? [])].filter(file => file.type.startsWith('image/'))
       if (files.length > 0) {
@@ -3867,7 +3958,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const onViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const target = event.target instanceof Element ? event.target : null
     setContextMenu(null); setCreateMenu(null); setNodeAddMenu(null)
-    if (!target?.closest('[data-canvas-no-zoom]')) { setBackgroundMenu(null) }
+    if (!target?.closest('[data-canvas-no-zoom]')) { setBackgroundMenu(null); setToolboxAnchor(null) }
     const isBackground = target?.closest('[data-node-id],[data-connection-hit]') === null
     const shouldPan = event.button === 1 || (event.button === 0 && (tool === 'pan' || temporaryPanTool) && isBackground)
     if (shouldPan) {
@@ -4215,6 +4306,12 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   // -------------------------------------------------------------- derived
 
   const nodeById = useMemo(() => new Map((document?.nodes ?? []).map(node => [node.id, node])), [document])
+  /** Selected usable images in selection order: the first becomes the toolbox
+   *  base, any others arrive as layers (same rule as adding from the gallery). */
+  const toolboxImages = useMemo(() => [...selectedIds]
+    .map(nodeId => nodeById.get(nodeId))
+    .filter((node): node is CanvasNode => node !== undefined && node.type === 'image' && usableAsset(node) !== undefined), [nodeById, selectedIds])
+  const toolboxBase = toolboxImages[0]
   /** The file node whose full-screen reader is open, with its asset resolved. */
   const filePreviewNode = useMemo(() => {
     if (filePreviewNodeId === null) return undefined
@@ -4251,12 +4348,12 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     if (skillMenu !== null) keepIds.add(skillMenu.nodeId)
     if (polishNode !== null) keepIds.add(polishNode.nodeId)
     if (fileTargetNodeId !== null) keepIds.add(fileTargetNodeId)
-    if (posterTarget !== null) keepIds.add(posterTarget.nodeId)
+    if (workbenchTarget?.nodeId !== undefined) keepIds.add(workbenchTarget.nodeId)
     if (maskTargetId !== null) keepIds.add(maskTargetId)
     if (focusNodeId !== null) keepIds.add(focusNodeId)
     for (const trace of Object.values(skillRuns)) keepIds.add(trace.nodeId)
     return visibleCanvasNodes(document.nodes, document.viewport, viewportSize, { marginPx: 200, keepIds })
-  }, [document, viewportSize, selectedIds, connecting, annotateNodeId, colorPickerNodeId, nodeAddMenu, skillMenu, polishNode, fileTargetNodeId, posterTarget, maskTargetId, focusNodeId, skillRuns])
+  }, [document, viewportSize, selectedIds, connecting, annotateNodeId, colorPickerNodeId, nodeAddMenu, skillMenu, polishNode, fileTargetNodeId, workbenchTarget, maskTargetId, focusNodeId, skillRuns])
 
   const isSpaceOrCtrl = temporaryPanTool
   const cursorClass = tool === 'pan' || isSpaceOrCtrl ? css.panCursor : css.selectCursor
@@ -4598,7 +4695,7 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
           <IconButton name="sketch" label={tt('mask.title')} active={metadata.editMask !== undefined} disabled={busyLabel !== undefined} onClick={() => setMaskTargetId(node.id)} />
           {metadata.editMask !== undefined ? <IconButton name="eraser" label={tt('mask.remove')} onClick={() => patchNode(node.id, { editMask: undefined })} /> : null}
           <IconButton name="removeBg" label={tt('canvas.removeBackground')} disabled={busyLabel !== undefined} onClick={() => { void removeNodeBackground(node) }} />
-          <IconButton name="text" label={tt('poster.title')} disabled={busyLabel !== undefined} onClick={() => { if (document !== null) setPosterTarget({ canvasId: document.id, nodeId: node.id }) }} />
+          <IconButton name="text" label={tt('poster.title')} disabled={busyLabel !== undefined} onClick={() => { const base = usableAsset(node); if (document !== null && base !== undefined) setWorkbenchTarget({ canvasId: document.id, nodeId: node.id, base }) }} />
           <IconButton name="layers" label={tt('canvas.splitLayers')} disabled={busyLabel !== undefined} onClick={() => { void splitLayers(node) }} />
           <span className={css.toolbarDivider} aria-hidden="true" />
           <IconButton name="expand" label={tt('canvas.preview.expand')} onClick={() => { openImageNode(node) }} />
@@ -5084,12 +5181,54 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
   const renderContextMenu = (): ReactNode => {
     if (contextMenu !== null) {
       const close = (): void => setContextMenu(null)
-      const items: Array<{ label: string; action: () => void; danger?: boolean; icon: ToolbarIconName }> = []
+      const items: Array<{
+        label: string
+        action?: () => void
+        danger?: boolean
+        icon: ToolbarIconName
+        children?: Array<{ label: string; action: () => void; icon: ToolbarIconName }>
+      }> = []
       if (contextMenu.type === 'node') {
         const node = nodeById.get(contextMenu.nodeId)
-        if (node !== undefined && node.type === 'image' && (assetOf(node)?.url.length ?? 0) > 0) {
+        const nodeAsset = node === undefined || node.type !== 'image' ? undefined : usableAsset(node)
+        if (node !== undefined && nodeAsset !== undefined) {
           items.push({ label: tt('canvas.preview.expand'), icon: 'expand', action: () => openImageNode(node) })
-          items.push({ label: tt('poster.title'), icon: 'text', action: () => { if (document !== null) setPosterTarget({ canvasId: document.id, nodeId: node.id }) } })
+          // Right-clicking a selected card keeps multi-selection: the clicked
+          // image is the base and the other selected pictures become layers.
+          const extraAssets = [...selectedIds]
+            .filter(nodeId => nodeId !== node.id)
+            .flatMap(nodeId => {
+              const other = nodeById.get(nodeId)
+              const otherAsset = other === undefined || other.type !== 'image' ? undefined : usableAsset(other)
+              return other === undefined || otherAsset === undefined ? [] : [{
+                ...otherAsset,
+                name: (other.title || otherAsset.name || '').trim().slice(0, 200),
+              }]
+            })
+          const appendAssets: CanvasAssetRef[] = [{
+            ...nodeAsset,
+            name: (node.title || nodeAsset.name || '').trim().slice(0, 200),
+          }, ...extraAssets]
+          items.push({
+            label: tt('canvas.addTo'),
+            icon: 'send',
+            children: [{
+              label: tt('workbench.instance.new'),
+              icon: 'layers',
+              action: () => {
+                if (document === null) return
+                setWorkbenchTarget({ canvasId: document.id, nodeId: node.id, base: nodeAsset, extraAssets, fresh: true })
+              },
+            }, ...workbenchInstances.map(instance => ({
+              label: tt('workbench.instance.addTo', { title: instance.title.trim() || tt('workbench.instance.untitled') }),
+              icon: 'send' as ToolbarIconName,
+              action: () => {
+                void appendAssetsToInstance(instance.id, appendAssets).catch(caught => {
+                  setError(caught instanceof Error ? caught.message : String(caught))
+                })
+              },
+            }))],
+          })
           items.push({ label: tt('canvas.download'), icon: 'download', action: () => downloadNode(node) })
         }
         if (node !== undefined && node.type === 'file' && (assetOf(node)?.url.length ?? 0) > 0) {
@@ -5136,7 +5275,23 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
         items.push({ label: tt('canvas.fitView'), icon: 'fit', action: fitView })
       }
       return <div className={css.contextMenu} style={{ left: contextMenu.screen.x, top: contextMenu.screen.y }} data-canvas-no-zoom="" role="menu">
-        {items.map(item => <button key={item.label} type="button" role="menuitem" data-danger={item.danger ? '' : undefined} onClick={() => { item.action(); close() }}><ToolbarIcon name={item.icon} />{item.label}</button>)}
+        {items.map(item => item.children !== undefined ? <div key={item.label} className={css.contextSubmenu}>
+          <button
+            type="button"
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={contextSubmenu === item.label}
+            onClick={() => { setContextSubmenu(open => open === item.label ? null : item.label) }}
+          ><ToolbarIcon name={item.icon} />{item.label}<ChevronRight size={13} className={css.contextSubmenuArrow} aria-hidden="true" /></button>
+          {contextSubmenu === item.label ? <div
+            className={css.contextSubmenuMenu}
+            role="menu"
+            aria-label={item.label}
+            data-side={(globalThis.innerWidth || 1024) - contextMenu.screen.x < 370 ? 'left' : 'right'}
+          >
+            {item.children.map(child => <button key={child.label} type="button" role="menuitem" onClick={() => { child.action(); close() }}><ToolbarIcon name={child.icon} />{child.label}</button>)}
+          </div> : null}
+        </div> : <button key={item.label} type="button" role="menuitem" data-danger={item.danger ? '' : undefined} onClick={() => { item.action?.(); close() }}><ToolbarIcon name={item.icon} />{item.label}</button>)}
       </div>
     }
     if (createMenu !== null) {
@@ -5294,6 +5449,25 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
             label={tt('canvas.skills.libraryButton')}
             active={skillLibraryOpen}
             onClick={() => { if (skillLibraryOpen) setSkillLibraryOpen(false); else openSkillLibrary() }}
+          />
+        </div>
+        <div className={css.dockItem} data-dock-item="" data-label={tt('toolbox.title')}>
+          <IconButton
+            name="toolbox"
+            size={18}
+            label={tt('toolbox.title')}
+            active={toolboxAnchor !== null}
+            onClick={event => {
+              if (toolboxAnchor !== null) { setToolboxAnchor(null); return }
+              clearMenuCloseTimer()
+              setBackgroundMenu(null)
+              setContextMenu(null)
+              setCreateMenu(null)
+              setNodeAddMenu(null)
+              const bounds = event.currentTarget.getBoundingClientRect()
+              const rootRect = rootRef.current?.getBoundingClientRect()
+              setToolboxAnchor({ x: bounds.left + bounds.width / 2 - (rootRect?.left ?? 0), y: bounds.top - (rootRect?.top ?? 0) })
+            }}
           />
         </div>
         <span className={css.dockDivider} aria-hidden="true" />
@@ -5526,28 +5700,112 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     </div> : null}
     {notice !== null ? <div className={css.errorToast} data-variant="notice" role="status" data-canvas-no-zoom=""><span>{notice}</span><button type="button" aria-label={tt('canvas.dismiss')} onClick={() => setNotice(null)}><ToolbarIcon name="close" /></button></div> : null}
 
-    {posterTarget !== null && document?.id === posterTarget.canvasId ? (() => {
-      const source = document.nodes.find(node => node.id === posterTarget.nodeId)
-      const asset = source === undefined ? undefined : usableAsset(source)
-      if (source === undefined || asset === undefined) return null
-      return <PosterEditor
+    {toolboxAnchor !== null ? <div
+      className={css.toolboxPanel}
+      style={{ left: toolboxAnchor.x, top: toolboxAnchor.y - 10 }}
+      data-canvas-no-zoom=""
+      role="dialog"
+      aria-label={tt('toolbox.title')}
+    >
+      <header className={css.toolboxHeader}>
+        <strong>{tt('toolbox.title')}</strong>
+        <small>{tt('toolbox.hint')}</small>
+      </header>
+      <button
+        type="button"
+        className={css.toolboxTool}
+        disabled={document === null}
+        onClick={() => {
+          if (document === null) return
+          if (toolboxBase === undefined) {
+            setWorkbenchTarget({ canvasId: document.id })
+            setToolboxAnchor(null)
+            return
+          }
+          const base = usableAsset(toolboxBase)
+          if (base === undefined) return
+          const extraAssets = toolboxImages.slice(1).flatMap(node => {
+            const other = usableAsset(node)
+            return other === undefined ? [] : [{ ...other, name: (node.title || other.name || '').trim().slice(0, 200) }]
+          })
+          setWorkbenchTarget({ canvasId: document.id, nodeId: toolboxBase.id, base, extraAssets })
+          setToolboxAnchor(null)
+        }}
+      >
+        <span className={css.toolboxToolIcon}><ToolbarIcon name="layers" size={20} /></span>
+        <span className={css.toolboxToolText}><strong>{tt('toolbox.layers.title')}</strong><small>{tt('toolbox.layers.hint')}</small></span>
+      </button>
+      <p className={css.toolboxBaseHint} data-ready={toolboxBase === undefined ? undefined : ''}>
+        {toolboxBase === undefined
+          ? tt('toolbox.blankHint')
+          : toolboxImages.length > 1
+            ? tt('toolbox.baseMany', { name: toolboxBase.title || tt('poster.logo'), count: toolboxImages.length - 1 })
+            : tt('toolbox.baseLabel', { name: toolboxBase.title || tt('poster.logo') })}
+      </p>
+    </div> : null}
+
+    {workbenchTarget !== null && document?.id === workbenchTarget.canvasId ? (() => {
+      const target = workbenchTarget
+      const source = target.nodeId === undefined ? undefined : document.nodes.find(node => node.id === target.nodeId)
+      if (target.nodeId !== undefined && source === undefined) return null
+      const asset = source === undefined ? target.base : usableAsset(source)
+      if (target.nodeId !== undefined && asset === undefined) return null
+      const linkedInstanceId = source === undefined || target.fresh === true ? undefined : nodeMetadata(source)?.instanceId
+      return <LayerWorkbench
+        key={`${target.canvasId}:${target.nodeId ?? (asset === undefined ? 'blank' : 'gallery')}:${asset?.assetId ?? 'transparent'}:${(target.extraAssets ?? []).map(extra => extra.assetId).join(',')}:${target.fresh === true ? 'fresh' : 'linked'}`}
         api={api}
+        instanceId={linkedInstanceId}
         asset={asset}
-        recipe={nodeMetadata(source).poster}
-        onClose={() => setPosterTarget(null)}
-        onSave={async (poster, dataUrl) => {
-          const canvasId = posterTarget.canvasId
-          const uploaded = await api.canvasUpload(dataUrl, poster.width, poster.height, { origin: 'upload', originId: `poster-${source.id}` })
-          if (documentRef.current?.id !== canvasId || !documentRef.current.nodes.some(node => node.id === source.id)) throw new Error(tt('poster.sourceChanged'))
+        initialAssets={target.extraAssets}
+        recipe={source === undefined ? undefined : workbenchRecipeFrom(nodeMetadata(source))}
+        onInstanceLinked={nextInstanceId => {
+          if (source === undefined || target.fresh === true) return
+          const latest = documentRef.current
+          if (latest?.id !== target.canvasId) return
+          const currentSource = latest.nodes.find(node => node.id === source.id)
+          if (currentSource === undefined || nodeMetadata(currentSource)?.instanceId === nextInstanceId) return
+          mutate(previous => ({
+            ...previous,
+            nodes: previous.nodes.map(node => node.id === source.id
+              ? { ...node, metadata: { ...node.metadata, instanceId: nextInstanceId } }
+              : node),
+          }))
+        }}
+        onClose={() => { setWorkbenchTarget(null); void refreshWorkbenchInstances() }}
+        onSynthesize={async (workbench, dataUrl, instance, outputSize) => {
+          const canvasId = target.canvasId
+          const sourceId = source?.id
+          // The workbench is an infinite workspace now: the rendered PNG and
+          // its content-union bounds can be larger than the old base frame.
+          const uploaded = await api.canvasUpload(dataUrl, outputSize.width, outputSize.height, { origin: 'upload', originId: sourceId === undefined ? (asset === undefined ? 'workbench-blank' : 'workbench-gallery') : `workbench-${sourceId}` })
+          const latest = documentRef.current
+          if (latest?.id !== canvasId) throw new Error(tt('poster.sourceChanged'))
+          const anchor = sourceId === undefined ? undefined : latest.nodes.find(node => node.id === sourceId)
+          if (sourceId !== undefined && anchor === undefined) throw new Error(tt('poster.sourceChanged'))
           const resultId = newId('node')
           const dimensions = sizeForAsset(uploaded)
+          // Node-origin compositions stay beside/connected to their source.
+          // Gallery-origin ones appear near the viewport centre at a free spot.
+          const spot = anchor === undefined ? freeSpotNear(canvasCenter(), dimensions.width, dimensions.height, latest.nodes) : { x: anchor.x + anchor.width + NODE_GAP, y: anchor.y }
+          const x = spot.x
+          const y = spot.y
           const result: CanvasNode = {
             id: resultId, type: 'image', title: tt('poster.resultTitle'),
-            x: source.x + source.width + NODE_GAP, y: source.y,
+            x, y,
             ...dimensions,
-            metadata: { asset: uploaded, status: 'success', sourceNodeId: source.id, poster },
+            metadata: {
+              asset: uploaded, status: 'success', workbench,
+              instanceId: instance.id,
+              ...anchor === undefined ? {} : { sourceNodeId: anchor.id },
+            },
           }
-          mutate(previous => ({ ...previous, nodes: [...previous.nodes, result], connections: [...previous.connections, { id: newId('edge'), fromNodeId: source.id, toNodeId: resultId }] }))
+          mutate(previous => ({
+            ...previous,
+            nodes: [...previous.nodes, result],
+            connections: anchor === undefined
+              ? previous.connections
+              : [...previous.connections, { id: newId('edge'), fromNodeId: anchor.id, toNodeId: resultId }],
+          }))
           setSelectedIds(new Set([resultId]))
           setNotice(tt('poster.saved'))
         }}
@@ -5557,6 +5815,29 @@ export function CanvasWorkspace(props: CanvasWorkspaceProps): React.JSX.Element 
     {pickerOpen ? <ImageManager
       api={api}
       initialTab="gallery"
+      destinations={[
+        {
+          id: 'layer-workbench',
+          label: tt('workbench.instance.new'),
+          onSelect: assets => {
+            const [base, ...extraAssets] = assets
+            const current = documentRef.current
+            if (base === undefined || current === null) return
+            setPickerOpen(false)
+            setWorkbenchTarget({ canvasId: current.id, base, extraAssets })
+          },
+        },
+        ...workbenchInstances.map(instance => ({
+          id: `workbench-instance-${instance.id}`,
+          label: tt('workbench.instance.addTo', { title: instance.title.trim() || tt('workbench.instance.untitled') }),
+          onSelect: async (assets: CanvasAssetRef[]) => {
+            // ImageManager owns its busy/error state and catches thrown errors,
+            // so only close the picker after the append actually succeeds.
+            await appendAssetsToInstance(instance.id, assets)
+            setPickerOpen(false)
+          },
+        })),
+      ]}
       onClose={() => { setPickerOpen(false) }}
       onAssets={assets => { addAssets(assets); setPickerOpen(false) }}
     /> : null}

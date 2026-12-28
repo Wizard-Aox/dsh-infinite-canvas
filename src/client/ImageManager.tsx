@@ -15,7 +15,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { createPortal } from 'react-dom'
 import {
   ChevronDown, ChevronRight, Eye, Folder, FolderOpen, FolderPlus, Image as ImageIcon,
-  Pencil, Trash2, Upload, X,
+  Layers, Pencil, Trash2, Upload, X,
 } from 'lucide-react'
 import type { ImageGenApi } from './api.ts'
 import { errorMessage, tt } from './helpers.ts'
@@ -176,11 +176,26 @@ function ImageNameEditor(props: { initial: string; onCommit: (name: string) => v
   />
 }
 
+/**
+ * A consumer of selected library images (for example the layer workbench).
+ * Keeping destinations data-driven lets the picker's "Add to…" entry grow
+ * without coupling the gallery modal to any particular canvas tool.
+ */
+export interface ImageManagerDestination {
+  id: string
+  label: string
+  onSelect: (assets: CanvasAssetRef[]) => void | Promise<void>
+}
+
 export interface ImageManagerProps {
   api: ImageGenApi
   initialTab?: ManagerTab
   onClose: () => void
-  onAssets: (assets: CanvasAssetRef[]) => void
+  onAssets: (assets: CanvasAssetRef[]) => void | Promise<void>
+  /** Optional footer primary action label; defaults to "Add to canvas". */
+  confirmLabel?: string
+  /** Optional "Add to…" destinations for the footer and context menu. */
+  destinations?: readonly ImageManagerDestination[]
 }
 
 /** Small in-memory cache of generated thumbnail object URLs (bounded LRU-ish). */
@@ -305,6 +320,11 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   const previewStageRef = useRef<HTMLDivElement | null>(null)
   const previewDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null)
   const [contextMenu, setContextMenu] = useState<{ item: ManagerImage; x: number; y: number } | null>(null)
+  /** The context menu is already a nested layer, so its destination list expands in place. */
+  const [contextDestinationOpen, setContextDestinationOpen] = useState(false)
+  /** Footer "Add to…" popover, positioned upward inside the modal. */
+  const [footerDestinationOpen, setFooterDestinationOpen] = useState(false)
+  const destinations = props.destinations ?? []
 
   const folders = galleryContents.folders
   const entries = galleryContents.entries
@@ -326,7 +346,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   }, [api])
 
   useEffect(() => {
-    if (confirmDialog === null && moveDialog === null && previewItem === null && contextMenu === null) return
+    if (confirmDialog === null && moveDialog === null && previewItem === null && contextMenu === null && !footerDestinationOpen) return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       event.stopImmediatePropagation()
@@ -336,6 +356,11 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
       }
       if (contextMenu !== null) {
         setContextMenu(null)
+        setContextDestinationOpen(false)
+        return
+      }
+      if (footerDestinationOpen) {
+        setFooterDestinationOpen(false)
         return
       }
       if (busy) return
@@ -344,7 +369,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => { window.removeEventListener('keydown', onKeyDown, true) }
-  }, [confirmDialog, moveDialog, previewItem, contextMenu, busy])
+  }, [confirmDialog, moveDialog, previewItem, contextMenu, footerDestinationOpen, busy])
 
   useEffect(() => {
     setPreviewView({ scale: 1, x: 0, y: 0 })
@@ -514,11 +539,14 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
 
   const visibleItems = tab === 'gallery' ? galleryItems : tab === 'history' ? historyItems : temporaryItems
   const selectedItems = useMemo(() => visibleItems.filter(item => selected.has(item.key)), [visibleItems, selected])
+  /** Right-clicking an already selected card keeps the multi-selection; otherwise it targets that card alone. */
+  const contextSelection = contextMenu === null ? [] : selected.has(contextMenu.item.key) ? selectedItems : [contextMenu.item]
 
   const resetTransient = (): void => {
     setSelected(new Set())
     setError(null)
     setRenamingImageKey(null)
+    setFooterDestinationOpen(false)
   }
 
   const switchTab = (next: ManagerTab): void => {
@@ -528,6 +556,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   }
 
   const toggleSelected = (key: string): void => {
+    setFooterDestinationOpen(false)
     setSelected(previous => {
       const next = new Set(previous)
       if (next.has(key)) next.delete(key)
@@ -537,6 +566,7 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
   }
 
   const selectAllVisible = (): void => {
+    setFooterDestinationOpen(false)
     setSelected(previous => {
       if (previous.size === visibleItems.length) return new Set()
       return new Set(visibleItems.map(item => item.key))
@@ -778,34 +808,68 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     }
   }
 
+  /** Gallery/history images are imported by the host; temp uploads are durable
+   *  canvas assets only after this copy. Original gallery files stay untouched. */
+  const importItemsAsAssets = async (items: ManagerImage[]): Promise<CanvasAssetRef[]> => {
+    const assets: CanvasAssetRef[] = []
+    for (const item of items) {
+      if (item.source === 'temp' && item.temp !== undefined) {
+        const loaded = await fetchImageData(item.url, item.mime)
+        const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
+          ? { width: item.width, height: item.height }
+          : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
+        const imported = await api.canvasUpload(`data:${loaded.mime};base64,${loaded.b64}`, size.width, size.height, {
+          origin: 'upload',
+          originId: item.temp.name || item.prompt,
+        })
+        // Carry a human-readable layer label without touching the immutable asset bytes.
+        assets.push({ ...imported, name: (item.temp.name || item.prompt).trim().slice(0, 200) })
+      } else if (item.entry !== undefined && item.imageIndex !== undefined && item.source !== 'temp') {
+        const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
+          ? { width: item.width, height: item.height }
+          : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
+        const imported = await api.canvasImport(item.source === 'history' ? 'history' : 'gallery', item.entry.id, item.imageIndex, size.width, size.height)
+        assets.push({ ...imported, name: (item.prompt || item.entry.model || '').trim().slice(0, 200) })
+      }
+    }
+    return assets
+  }
+
+  /** Only records that point at a concrete gallery/history/temp image can be imported. */
+  const importableItems = (items: ManagerImage[]): ManagerImage[] => items.filter(item => item.source === 'temp'
+    ? item.temp !== undefined
+    : item.entry !== undefined && item.imageIndex !== undefined)
+
   const addSelectedToCanvas = async (): Promise<void> => {
     if (busy || selectedItems.length === 0) return
-    const items = selectedItems.filter(item => item.source === 'temp'
-      ? item.temp !== undefined
-      : item.entry !== undefined && item.imageIndex !== undefined)
+    const items = importableItems(selectedItems)
     if (items.length === 0) return
     setBusy(true)
     setError(null)
+    setFooterDestinationOpen(false)
     try {
-      const assets: CanvasAssetRef[] = []
-      for (const item of items) {
-        if (item.source === 'temp' && item.temp !== undefined) {
-          const loaded = await fetchImageData(item.url, item.mime)
-          const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
-            ? { width: item.width, height: item.height }
-            : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
-          assets.push(await api.canvasUpload(`data:${loaded.mime};base64,${loaded.b64}`, size.width, size.height, {
-            origin: 'upload',
-            originId: item.temp.name || item.prompt,
-          }))
-        } else if (item.entry !== undefined && item.imageIndex !== undefined && item.source !== 'temp') {
-          const size = item.width !== undefined && item.height !== undefined && item.width > 0 && item.height > 0
-            ? { width: item.width, height: item.height }
-            : await readImageSize(item.url).catch(() => ({ width: 1024, height: 1024 }))
-          assets.push(await api.canvasImport(item.source === 'history' ? 'history' : 'gallery', item.entry.id, item.imageIndex, size.width, size.height))
-        }
-      }
-      if (assets.length > 0) props.onAssets(assets)
+      const assets = await importItemsAsAssets(items)
+      if (assets.length > 0) await props.onAssets(assets)
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Send chosen images to a registered destination (for example a workbench). */
+  const sendItemsToDestination = async (items: ManagerImage[], destination: ImageManagerDestination): Promise<void> => {
+    if (busy) return
+    const importable = importableItems(items)
+    if (importable.length === 0) return
+    setBusy(true)
+    setError(null)
+    setContextMenu(null)
+    setContextDestinationOpen(false)
+    setFooterDestinationOpen(false)
+    try {
+      const assets = await importItemsAsAssets(importable)
+      if (assets.length > 0) await destination.onSelect(assets)
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -946,6 +1010,8 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         if (event.target instanceof Element && event.target.closest('button') !== null) return
         event.preventDefault()
         event.stopPropagation()
+        setContextDestinationOpen(false)
+        setFooterDestinationOpen(false)
         setContextMenu({ item, x: event.clientX, y: event.clientY })
       }}
       onKeyDown={event => {
@@ -1121,18 +1187,36 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
             className={css.managerButtonPrimary}
             disabled={busy || selectedCount === 0}
             onClick={() => { void addSelectedToCanvas() }}
-          >{tt('canvas.addToCanvas')}</button>
+          >{props.confirmLabel ?? tt('canvas.addToCanvas')}</button>
+          {destinations.length > 0 ? <div className={css.imageManagerAddTo}>
+            <button
+              type="button"
+              className={css.managerButton}
+              aria-haspopup="menu"
+              aria-expanded={footerDestinationOpen}
+              disabled={busy || selectedCount === 0}
+              onClick={() => { setFooterDestinationOpen(open => !open) }}
+            >{tt('canvas.addTo')}<ChevronDown size={13} aria-hidden="true" /></button>
+            {footerDestinationOpen ? <div className={css.imageManagerAddToMenu} role="menu" aria-label={tt('canvas.addTo')}>
+              {destinations.map(destination => <button
+                key={destination.id}
+                type="button"
+                role="menuitem"
+                onClick={() => { void sendItemsToDestination(selectedItems, destination) }}
+              ><Layers size={14} strokeWidth={1.7} aria-hidden="true" />{destination.label}</button>)}
+            </div> : null}
+          </div> : null}
           <button
             type="button"
             className={css.managerButton}
             disabled={busy || selectedCount === 0}
-            onClick={() => { openMoveDialog(selectedItems) }}
+            onClick={() => { setFooterDestinationOpen(false); openMoveDialog(selectedItems) }}
           >{tab === 'gallery' ? tt('canvas.imageManager.moveTo') : tab === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveToLibrary')}</button>
           <button
             type="button"
             className={`${css.managerButton} ${css.managerButtonDanger}`}
             disabled={busy || selectedCount === 0}
-            onClick={() => { askDeleteImages(selectedItems) }}
+            onClick={() => { setFooterDestinationOpen(false); askDeleteImages(selectedItems) }}
           >{tt('canvas.imageManager.delete')}{selectedCount > 0 ? ` (${selectedCount})` : ''}</button>
         </div>
       </footer>
@@ -1198,14 +1282,14 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
     {contextMenu !== null ? createPortal(<>
       <div
         className={css.imageManagerContextScrim}
-        onPointerDown={() => { setContextMenu(null) }}
-        onContextMenu={event => { event.preventDefault(); setContextMenu(null) }}
+        onPointerDown={() => { setContextMenu(null); setContextDestinationOpen(false) }}
+        onContextMenu={event => { event.preventDefault(); setContextMenu(null); setContextDestinationOpen(false) }}
       />
       <div
         className={css.imageManagerContextMenu}
         style={{
           left: Math.max(8, Math.min(contextMenu.x, (globalThis.innerWidth || 1024) - 196)),
-          top: Math.max(8, Math.min(contextMenu.y, (globalThis.innerHeight || 768) - 168)),
+          top: Math.max(8, Math.min(contextMenu.y, (globalThis.innerHeight || 768) - 224)),
         }}
         role="menu"
         aria-label={tt('canvas.imageManager.imageActions')}
@@ -1217,6 +1301,27 @@ export function ImageManager(props: ImageManagerProps): React.JSX.Element {
         <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); setPreviewItem(item) }}>
           <Eye size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.imageManager.viewImage')}
         </button>
+        {destinations.length > 0 ? <div className={css.imageManagerContextGroup}>
+          <button
+            type="button"
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={contextDestinationOpen}
+            onClick={() => { setContextDestinationOpen(open => !open) }}
+          >
+            <Layers size={14} strokeWidth={1.7} aria-hidden="true" />{tt('canvas.addTo')}
+            <ChevronRight size={13} className={css.imageManagerContextMore} aria-hidden="true" />
+          </button>
+          {contextDestinationOpen ? <div className={css.imageManagerContextSubmenu} role="menu" aria-label={tt('canvas.addTo')}>
+            {destinations.map(destination => <button
+              key={destination.id}
+              type="button"
+              role="menuitem"
+              disabled={busy}
+              onClick={() => { void sendItemsToDestination(contextSelection, destination) }}
+            >{destination.label}</button>)}
+          </div> : null}
+        </div> : null}
         <button type="button" role="menuitem" onClick={() => { const item = contextMenu.item; setContextMenu(null); openMoveDialog([item]) }}>
           <FolderOpen size={14} strokeWidth={1.7} aria-hidden="true" />{contextMenu.item.source === 'history' ? tt('canvas.imageManager.saveToLibrary') : tt('canvas.imageManager.moveTo')}
         </button>

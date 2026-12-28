@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { CanvasAssetRef, CanvasDocument, CanvasFileKind, CanvasNode, CanvasSummary } from './protocol.ts'
 import { isPosterDocument } from './poster.ts'
+import { isWorkbenchDocument } from './workbench.ts'
 import { imageDataRoot } from './image-storage-path.ts'
 
 /** Cap on one canvas file asset (arbitrary types travel as raw bytes). */
@@ -315,6 +316,7 @@ function isNode(value: unknown): value is CanvasNode {
   const state = (metadata ?? {}) as Record<string, unknown>
   if (node.type === 'image') {
     if (state.poster !== undefined && !isPosterDocument(state.poster)) return false
+    if (state.workbench !== undefined && !isWorkbenchDocument(state.workbench)) return false
     if (state.asset !== undefined && !isAssetRef(state.asset)) return false
     if (state.editMask !== undefined && !isAssetRef(state.editMask)) return false
     if (state.maskEdit !== undefined) {

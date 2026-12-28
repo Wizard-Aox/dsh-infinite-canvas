@@ -3,7 +3,7 @@
  * data access path the panel uses — plain fetch, same origin.
  */
 
-import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, UPDATE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type UpdateInfo } from '../protocol.ts'
+import { CANVAS_API, CANVAS_SKILL_API, CONVERSATION_IMAGE_API, DATA_FOLDER_API, DIAGNOSTICS_API, GALLERY_API, GENERATE_API, HISTORY_API, PROMPT_ENHANCE_API, REVERSE_PROMPT_API, STORAGE_API, TASK_API, UPDATE_API, WORKBENCH_INSTANCE_API, type PptRunRequest, type PptRuntimeStatus, type ReversePromptRequest, type CanvasAssetRef, type CanvasDocument, type CanvasFilePreview, type CanvasLayerPlan, type CanvasPresencePayload, type CanvasSkillCatalog, type CanvasSkillConfigApplyRequest, type CanvasSkillConfigApplyResult, type CanvasSkillConfigSaveRequest, type CanvasSkillConfigSaveResult, type CanvasSkillInstallRequest, type CanvasSkillInstallResult, type CanvasSkillLibrary, type CanvasSkillRemoveResult, type CanvasSkillRunRequest, type CanvasSkillTask, type CanvasSummary, type DiagnosticEntry, type GenerateRequest, type GenerateResult, type GenerationTask, type GenerationTaskSummary, type HistoryCategory, type HistoryEntry, type HistoryEntryInput, type UpdateInfo, type WorkbenchDocument, type WorkbenchInstanceAppendResult, type WorkbenchInstanceDocument, type WorkbenchInstanceSummary } from '../protocol.ts'
 import { SHARE_API, TEMP_UPLOAD_API } from '../protocol.ts'
 import type { CanvasAgentCommand, CanvasAgentCommandReport, GalleryContents, GalleryFolderAction, GalleryFolderResult, GalleryImageRef, GalleryPlacement, TempUploadedImage } from '../protocol.ts'
 import { activeImageGenLanguage } from './helpers.ts'
@@ -440,6 +440,58 @@ export class ImageGenApi {
   async canvasFavorite(id: string, favorite: boolean): Promise<CanvasSummary[]> {
     const response = await fetch(CANVAS_API.favorite, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, favorite }) })
     return (await readEnvelope<{ ok: true; projects: CanvasSummary[] }>(response)).projects
+  }
+
+  // ------------------------------------------------ workbench instances
+
+  /** List persisted layer-workbench instances for the internal switcher / external targets. */
+  async instanceList(): Promise<WorkbenchInstanceSummary[]> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.list, { method: 'POST' })
+    return (await readEnvelope<{ ok: true; instances: WorkbenchInstanceSummary[] }>(response)).instances
+  }
+
+  async instanceCreate(title?: string, workbench?: WorkbenchDocument): Promise<WorkbenchInstanceDocument> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.create, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, workbench }),
+    })
+    return (await readEnvelope<{ ok: true; instance: WorkbenchInstanceDocument }>(response)).instance
+  }
+
+  async instanceRead(id: string): Promise<WorkbenchInstanceDocument> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.read, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }),
+    })
+    return (await readEnvelope<{ ok: true; instance: WorkbenchInstanceDocument }>(response)).instance
+  }
+
+  async instanceSave(instance: WorkbenchInstanceDocument, expectedRevision: number): Promise<WorkbenchInstanceDocument> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.save, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ instance, expectedRevision }),
+    })
+    return (await readEnvelope<{ ok: true; instance: WorkbenchInstanceDocument }>(response)).instance
+  }
+
+  async instanceRemove(id: string): Promise<WorkbenchInstanceSummary[]> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.remove, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }),
+    })
+    return (await readEnvelope<{ ok: true; instances: WorkbenchInstanceSummary[] }>(response)).instances
+  }
+
+  async instanceFavorite(id: string, favorite: boolean): Promise<WorkbenchInstanceSummary[]> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.favorite, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, favorite }),
+    })
+    return (await readEnvelope<{ ok: true; instances: WorkbenchInstanceSummary[] }>(response)).instances
+  }
+
+  /** Append selected gallery/canvas assets directly to one stored instance. */
+  async instanceAppend(id: string, assets: CanvasAssetRef[]): Promise<WorkbenchInstanceAppendResult> {
+    const response = await fetch(WORKBENCH_INSTANCE_API.append, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, assets }),
+    })
+    const body = await readEnvelope<{ ok: true } & WorkbenchInstanceAppendResult>(response)
+    return { instance: body.instance, addedLayerIds: body.addedLayerIds }
   }
 
   /** Mirror the active canvas and selection so Agent tools can read them. */

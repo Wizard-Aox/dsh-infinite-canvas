@@ -8,7 +8,7 @@
 export const IMAGEGEN_SETTINGS_NAMESPACE = 'dsh-imagegen'
 
 /** Published package version shared by the host updater and the client UI. */
-export const PLUGIN_VERSION = '0.3.0'
+export const PLUGIN_VERSION = '0.4.0'
 
 /** Same-origin route family, with profile-controlled host-authenticated remote access. */
 export const SETTINGS_API = {
@@ -344,6 +344,23 @@ export const CANVAS_API = {
   presence: '/api/dsh-imagegen/canvas/presence',
   /** Agent → browser canvas command poll / result report. */
   agentCommands: '/api/dsh-imagegen/canvas/agent/commands',
+} as const
+
+/**
+ * Same-origin route family for the layer workbench's own persistent documents.
+ * An "instance" mirrors a canvas page (list/create/read/save/remove/favorite)
+ * but stores a WorkbenchDocument instead of a node graph, and stays separate
+ * from the user's normal canvas project list.
+ */
+export const WORKBENCH_INSTANCE_API = {
+  list: '/api/dsh-imagegen/workbench/instances/list',
+  create: '/api/dsh-imagegen/workbench/instances/create',
+  read: '/api/dsh-imagegen/workbench/instances/read',
+  save: '/api/dsh-imagegen/workbench/instances/save',
+  remove: '/api/dsh-imagegen/workbench/instances/remove',
+  favorite: '/api/dsh-imagegen/workbench/instances/favorite',
+  /** Append selected canvas assets as image layers without opening the workbench. */
+  append: '/api/dsh-imagegen/workbench/instances/append',
 } as const
 
 /** Same-origin route family for canvas skills (catalog + run control). */
@@ -1045,11 +1062,16 @@ export interface CanvasViewport {
 }
 
 export type { PosterDocument, PosterLayer, PosterTextLayer, PosterImageLayer } from './poster.ts'
+export type { WorkbenchDocument, WorkbenchLayer, WorkbenchTextLayer, WorkbenchImageLayer } from './workbench.ts'
 
 /** Free-form per-node state, mirroring the node-graph canvas model. */
 export interface CanvasNodeMetadata {
-  /** Editable overlay recipe; asset remains the flattened, compatible image. */
+  /** Legacy version-1 poster overlay recipe; still readable and upgraded on open. */
   poster?: import('./poster.ts').PosterDocument
+  /** Editable version-2 layer-workbench recipe; asset remains the flattened PNG. */
+  workbench?: import('./workbench.ts').WorkbenchDocument
+  /** The persisted workbench instance this synthesized node was created from. */
+  instanceId?: string
   /** Image nodes: the rendered asset. */
   asset?: CanvasAssetRef
   status?: 'idle' | 'generating' | 'success' | 'error'
@@ -1163,6 +1185,35 @@ export interface CanvasSummary {
   updatedAt: number
   /** User pinned this canvas to the favorites group. */
   favorite?: boolean
+}
+
+/** List-row of one persistent layer-workbench instance (mirror of CanvasSummary). */
+export interface WorkbenchInstanceSummary {
+  id: string
+  title: string
+  revision: number
+  layerCount: number
+  createdAt: number
+  updatedAt: number
+  /** User pinned this instance to the favorites group inside the workbench. */
+  favorite?: boolean
+}
+
+/** One autosaved layer-workbench instance: canvas-like metadata + the editable recipe. */
+export interface WorkbenchInstanceDocument {
+  version: 1
+  id: string
+  title: string
+  revision: number
+  workbench: import('./workbench.ts').WorkbenchDocument
+  createdAt: number
+  updatedAt: number
+}
+
+/** Result of appending external canvas assets to a persisted instance. */
+export interface WorkbenchInstanceAppendResult {
+  instance: WorkbenchInstanceDocument
+  addedLayerIds: string[]
 }
 
 /** Metadata shared by the ecommerce product-set workflow. */

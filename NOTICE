@@ -30,9 +30,17 @@ Summary of modifications since the upstream snapshot:
   tools/attachments scope (v0.3.0): read canvas state and selected image pixels;
   add/update text, config, image and sketch nodes; connect nodes; generate/edit
   images and query/cancel tasks; place completed task images back on the canvas.
-  The "tool injection" and "prompt injection" settings now live-register and
-  unregister the tools and guidance; canvas writes are executed by the open
-  browser canvas through an in-memory host command queue and stay undoable.
+  The "tool injection" and "prompt injection" settings live-register and
+  unregister the tools and guidance.
+- v0.4.0: Agent canvas reads and writes run directly on the host-side
+  CanvasStore without requiring an open canvas; the browser polls host
+  revisions and merges concurrent edits three-way.
+- v0.4.0: Replaced the fixed-frame poster editor with persistent, independent
+  Layer Workbench instances. Support includes multiple instances with rename,
+  favorites and deletion, debounced autosave with three-way merge, right-click
+  and gallery hand-off, image and text layers, drag-and-drop file imports,
+  linked width/height sliders, an infinite workspace with content-bounds PNG
+  export, layer-label drag reordering, and legacy poster migration.
 - Removed unused legacy host routes and modules for conversation/agent images,
   image sharing, object-storage probing, self-update checks, diagnostics
   readback, client boot reporting, task cancel/retry, and background
